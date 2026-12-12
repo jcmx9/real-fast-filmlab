@@ -20,6 +20,21 @@ ICC_PROFILE_DATE = (2026, 1, 1, 0, 0, 0)  # year, month, day, hour, minute, seco
 GREY_CURVE_ENTRIES = 1024
 ICC_D50 = (0.9642, 1.0, 0.8249)  # profile connection space illuminant
 JPEG_FULL_CHROMA = 0  # Pillow: 4:4:4, colour at full resolution
+# Deflate with a predictor. TIFF 6.0 does not list it (exiftool -validate:
+# "Invalid value for IFD0 tag 0x0103 Compression"), every common program
+# reads it, and the files are smaller than uncompressed; LZW, which TIFF
+# 6.0 knows, makes 16-bit pictures larger than leaving them as they are.
+# The warning is known and accepted.
+TIFF_COMPRESSION = "zlib"
+EXIF_IMAGE_DESCRIPTION = 0x010E
+EXIF_SOFTWARE = 0x0131
+EXIF_YCBCR_POSITIONING = 0x0213  # required in a JPEG
+YCBCR_CENTERED = 1
+
+
+def software() -> str:
+    """What the Software tag of every output says."""
+    return f"real-fast-filmlab {__version__}"
 
 
 def quantize[T: (np.uint8, np.uint16)](
@@ -110,7 +125,10 @@ def grey_icc_profile() -> bytes:
 
 
 def write_tiff(path: Path, srgb: FloatImage, *, description: str) -> None:
-    """Write a 16-bit TIFF with its profile: sRGB, or grey with the sRGB curve."""
+    """Write a 16-bit TIFF with its profile: sRGB, or grey with the sRGB curve.
+
+    Compressed with Deflate (see TIFF_COMPRESSION).
+    """
     data = quantize(srgb, np.uint16)
     is_rgb = data.ndim == 3
     ascii_description = description.encode("ascii", "replace").decode("ascii")
@@ -120,12 +138,12 @@ def write_tiff(path: Path, srgb: FloatImage, *, description: str) -> None:
             tmp,
             data,
             photometric="rgb" if is_rgb else "minisblack",
-            compression="zlib",
+            compression=TIFF_COMPRESSION,
             predictor=True,
             iccprofile=srgb_icc_profile() if is_rgb else grey_icc_profile(),
             metadata=None,
             description=ascii_description,
-            software=f"real-fast-filmlab {__version__}",
+            software=software(),
         )
 
     atomic_write(path, write, create_parents=False, exclusive=True)
@@ -146,7 +164,11 @@ def write_jpeg(
     data = quantize(srgb, np.uint8)
     image = Image.fromarray(data)
     exif = Image.Exif()
-    exif[0x010E] = description.encode("ascii", "replace").decode("ascii")
+    exif[EXIF_IMAGE_DESCRIPTION] = description.encode("ascii", "replace").decode(
+        "ascii"
+    )
+    exif[EXIF_SOFTWARE] = software()
+    exif[EXIF_YCBCR_POSITIONING] = YCBCR_CENTERED
     exif_bytes = exif.tobytes()
     buffer = io.BytesIO()
     try:

@@ -98,15 +98,15 @@ def load(
         rawpy.LibRawMemPoolOverflowError,  # type: ignore[attr-defined]  # rawpy ships no stubs
     ) as exc:
         # not the file's fault: the machine ran out of memory
-        raise MemoryError(f"cannot read {path.name}: {exc}") from exc
+        raise MemoryError(f"cannot read {path.name}: {_text(exc)}") from exc
     except rawpy.LibRawIOError as exc:  # type: ignore[attr-defined]  # rawpy ships no stubs
         # LibRaw reports every read problem the same way, without errno: a
         # plain read tells an unreadable file (permission, I/O error, drive
         # gone) from a truncated or corrupt one
         cause = _read_failure(path) or exc
-        raise RawLoadError(f"cannot read {path.name}: {cause}") from cause
+        raise RawLoadError(f"cannot read {path.name}: {_text(cause)}") from cause
     except (rawpy.LibRawError, OSError, ValueError) as exc:  # type: ignore[attr-defined]  # rawpy ships no stubs
-        raise RawLoadError(f"cannot read {path.name}: {exc}") from exc
+        raise RawLoadError(f"cannot read {path.name}: {_text(exc)}") from exc
     if rgb16.ndim != 3 or rgb16.shape[2] != 3:
         # a monochrome sensor (no colour filters): one channel, no colour
         # to take the film base from
@@ -170,6 +170,13 @@ def _scan_exposure(other: object) -> float | None:
         return None
     aperture = positive("aperture") or 1.0
     return math.log10(shutter * iso / (aperture * aperture))
+
+
+def _text(exc: BaseException) -> str:
+    """Message of `exc`; LibRaw's come as bytes and would show as b'...'."""
+    if len(exc.args) == 1 and isinstance(exc.args[0], bytes):
+        return exc.args[0].decode("utf-8", "replace")
+    return str(exc)
 
 
 def _read_failure(path: Path) -> OSError | None:

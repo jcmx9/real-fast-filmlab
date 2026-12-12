@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from real_fast_filmlab.config import (
+    BW_DIR_FIELD,
     IGNORED_KEYS,
     Config,
     format_errors,
@@ -53,7 +54,8 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
     (
         "Ordner",
         (
-            Key("negative_dir", "Eingang: hier RAW-Dateien hineinlegen"),
+            Key("negative_dir", "Eingang Farbnegative: hier RAW-Dateien hineinlegen"),
+            Key("negative_bw_dir", "Eingang Schwarzweiß-Negative"),
             Key("photos_dir", "fertige Bilder"),
             Key("archive_dir", "Originale nach der Verarbeitung"),
         ),
@@ -76,7 +78,7 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
         "Bildwirkung",
         (
             Key("contrast", "Kontrast, 0 = keiner, üblich 0.2 bis 0.5"),
-            Key("saturation", "Farbsättigung, 1 = unverändert, üblich 1.1 bis 1.3"),
+            Key("saturation", "Farbsättigung, 1 = unverändert, kräftiger 1.1 bis 1.3"),
             Key("flatfield", "leer = aus; RAW des leeren Halters gegen Randabfall"),
         ),
     ),
@@ -93,6 +95,7 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
             Key("service", "Hintergrunddienst: neue Negative automatisch umwandeln"),
             Key("update_check", "höchstens einmal pro Woche nach neuer Version sehen"),
             Key("notify", "Mitteilung nach jedem Lauf"),
+            Key("slide_reject", "Dias nicht entwickeln; false: nur kennzeichnen"),
             Key("parallel_jobs", PARALLEL_JOBS_COMMENT),
             Key("settle_seconds", "Dienst: Sekunden ohne Änderung vor dem Start"),
             Key("exiftool_path", "leer = exiftool automatisch suchen"),
@@ -101,6 +104,7 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
     (
         "Experten-Schwellen (nur bei ungewöhnlichem Material ändern, siehe README)",
         (
+            Key("crop_inset", "Zuschnitt: größter Sicherheitsrand je Seite"),
             Key("measure_inset", "Rand des Messfensters je Seite"),
             Key("holder_delta", "Filmmaske: Dichte über der Basis"),
             Key("holder_min", "Halter: Mindestdichte, höchstens holder_delta"),
@@ -114,7 +118,9 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
             Key("dmin_percentile", "Perzentil der Filmbasis (%)"),
             Key("white_percentile", "Perzentil des Weißpunkts (%)"),
             Key("edge_white", "Weißpunkt: Zugabe für helle Bildränder, 0 = aus"),
-            Key("bw_threshold", "Farbe/Schwarzweiß-Grenze"),
+            Key("bw_threshold", "Grenze der Hinweise „sieht farbig/schwarzweiß aus“"),
+            Key("slide_range", "Dia-Prüfung: Dichteumfang in Rot; 0 = aus"),
+            Key("slide_mask", "Dia-Prüfung: Zweifel nur ohne Orangemaske; 0 = nie"),
             Key("gamma_color", "Gradation Farbfilm"),
             Key("gamma_bw", "Gradation Schwarzweißfilm"),
             Key("hue_tol", "Rollen-Gruppierung: Farbton-Abstand"),
@@ -153,14 +159,28 @@ def key_line(key: Key, value: object) -> str:
     return f"{assignment.ljust(COMMENT_COLUMN - 1)} # {comment}\n"
 
 
+BW_FOLDER_NAME = "Negative SW"  # the black-and-white input, beside the colour one
+
+
+def bw_folder_beside(negative: Path) -> Path:
+    """Where the black-and-white input folder goes unless a place is named."""
+    return negative.expanduser().absolute().parent / BW_FOLDER_NAME
+
+
 def default_values(folders: dict[str, Path]) -> dict[str, object]:
-    """Value of every key in a new file: the defaults plus the given folders."""
+    """Value of every key in a new file: the defaults plus the given folders.
+
+    Without a folder for the black-and-white negatives it lies beside the
+    colour one.
+    """
     defaults = Config()
     values: dict[str, object] = {k.name: getattr(defaults, k.name) for k in ALL_KEYS}
     # full paths: the background service has no folder of its own to count from
     values.update(
         {name: folder.expanduser().absolute() for name, folder in folders.items()}
     )
+    if values[BW_DIR_FIELD] is None:
+        values[BW_DIR_FIELD] = bw_folder_beside(folders["negative_dir"])
     return values
 
 
@@ -206,8 +226,9 @@ def init_file(
 ) -> InitResult:
     """Write the complete config file, or complete an existing one.
 
-    A new file gets every key (`folders` for the three folders, defaults for
-    the rest). An existing file must be valid; keys it lacks are appended with
+    A new file gets every key (`folders` for the folders, defaults for the
+    rest; the black-and-white input lies beside the colour one unless
+    `folders` names it). An existing file must be valid; keys it lacks are appended with
     the values the file produces now (defaults, or values derived from its
     other keys), so appending never changes what the file means. Exception:
     a missing `service` is written as the current state (`service_installed`),
@@ -238,6 +259,9 @@ def init_file(
     for name, folder in folders.items():
         if current[name] is None:
             current[name] = folder.expanduser().absolute()
+    if current[BW_DIR_FIELD] is None:
+        # beside the colour input the file names, wherever the user put it
+        current[BW_DIR_FIELD] = bw_folder_beside(Path(str(current["negative_dir"])))
     if "service" not in present and service_installed is not None:
         current["service"] = service_installed()
     if expert_reset:

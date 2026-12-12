@@ -3,17 +3,18 @@
 Frames are grouped by the hue of their film base. Within a group the roll
 repairs what a single frame cannot know: the film base of high-key frames,
 the colour of the white point, the colour crossover, the frame size of
-frames whose border could not be found, and the look.
+frames whose border could not be found, the format of a frame that came
+out in another one than the clear majority of its roll, and the look.
 """
 
 import logging
 import math
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
+import numpy.typing as npt
 
 from real_fast_filmlab.core.analyzer import FrameAnalysis, look_stats_for
 from real_fast_filmlab.core.converter import MIN_SPREAD, NO_CROSSOVER, Triple
@@ -36,12 +37,26 @@ log = logging.getLogger(__name__)
 
 ROLL_MIN_FRAMES = 3  # frames a roll value (white colour, frame size) needs
 SIZE_TOLERANCE = 0.03  # frames this close to the roll's size are left alone
+# Format of the roll: the format of at least this share of a group's
+# confident frames; the smallest case is 3 of 4. Set, not measured: the real
+# rolls at hand are all of one format.
+FORMAT_MAJORITY = 0.75
+# Same format, size further off than this: named. Measured on real rolls,
+# sides against the median of the folder: within 0.1 % and 0.8 % for two
+# rolls of one session each, -4.4 ... +0.7 % for a folder of several
+# sessions. The smallest step between two formats is 8.9 % (6x7 to 6x4.5).
+SIZE_NOTE_TOLERANCE = 0.06
 # Scan exposure, judged by the brightest channel of the film base
 BASE_TOO_DARK = 0.125  # of the sensor range: three stops of headroom unused
 KEYSTONE_TOLERANCE = 0.4  # degrees between opposite frame edges, batch median
 BASE_CLIPPED = 0.98  # film base at the sensor's limit
 
 type ExposureFinding = Literal["under", "over"]
+# what the roll found about a frame's crop (see review_frames)
+type FrameFinding = Literal[
+    "", "roll size", "roll format", "format unsure", "size differs"
+]
+type _Kind = tuple[str, bool]  # format and orientation (True: landscape or square)
 
 
 @dataclass(frozen=True)
@@ -77,6 +92,27 @@ class RollDecision:
     geometry: FrameGeometry | None = None
 
 
+@dataclass(frozen=True)
+class FrameReview:
+    """What the roll says about the crop of one frame.
+
+    `geometry` replaces the frame's own (None: the own one stands).
+    `finding`: "roll size" - the roll's frame size was put around a cut or an
+    uncertain frame; "roll format" - the frame had another format than the
+    roll and the roll's was found in the picture; "format unsure" - it had
+    another format and the roll's was not found: the own crop is kept but no
+    longer counts as confident; "size differs" - the roll's format, but
+    clearly another size (kept, confident). `own_format` and `roll_format`
+    name the frame's own format ("free": none) and the one it was compared
+    to, where the roll changed the frame or its confidence.
+    """
+
+    geometry: FrameGeometry | None = None
+    finding: FrameFinding = ""
+    own_format: str = ""
+    roll_format: str = ""
+
+
 def group_by_signature(
     signatures: Sequence[tuple[float, float]], hue_tol: float
 ) -> list[int]:
@@ -101,14 +137,24 @@ def group_by_signature(
 def roll_frames(
     analyses: Sequence[FrameAnalysis], settings: RollSettings
 ) -> list[FrameGeometry | None]:
-    """The roll's frame size per frame where it replaces the frame's own.
+    """The frame per frame where the roll replaces the frame's own.
 
-    None where the frame's own stands (see _roll_geometry). A frame that
-    gets another one has to be measured again in it before `decide`: white
-    point, colour/BW, crossover and look belong to the final crop.
+    None where the frame's own stands: the geometries of `review_frames`.
+    """
+    return [review.geometry for review in review_frames(analyses, settings)]
+
+
+def review_frames(
+    analyses: Sequence[FrameAnalysis], settings: RollSettings
+) -> list[FrameReview]:
+    """What the roll says about each frame's crop (see _review_group).
+
+    Call it with the analyses of the frames' own detection. A frame that
+    gets another geometry has to be measured again in it before `decide`:
+    white point, colour/BW, crossover and look belong to the final crop.
     """
     groups = group_by_signature([a.signature for a in analyses], settings.hue_tol)
-    return _roll_geometry(analyses, groups)
+    return _review(analyses, groups)
 
 
 def decide(
@@ -127,7 +173,8 @@ def decide(
     leans on the roll. Crossover: measured per colour frame with the film
     base and white point finally used, combined with the roll's value.
     Frame: a frame whose border was not found, or that came out smaller or
-    in another format than the roll's frames, gets the roll's frame size.
+    in another format than the clear majority of the roll's frames, gets the
+    roll's frame, or loses its confidence (see _review_group).
     Look: the base look plus a top-up from the median statistics of its
     group (high-key frames left out while others exist); the statistics are
     those of the crossover-corrected preview.
@@ -145,17 +192,7 @@ def decide(
         analysis.d_min if baseline is None else baseline
         for analysis, baseline in zip(analyses, baselines, strict=True)
     ]
-    is_bw = [
-        _group_is_bw(analysis, group_members)
-        for analysis, group_members in zip(analyses, members, strict=True)
-    ]
-    for index, (analysis, bw) in enumerate(zip(analyses, is_bw, strict=True)):
-        if bw != analysis.is_bw:
-            log.info(
-                "frame %d: roll majority overrides measurement, developed as %s",
-                index,
-                "bw" if bw else "colour",
-            )
+    is_bw = [analysis.is_bw for analysis in analyses]  # given with the scans
     d_white_used = _roll_white(analyses, d_min_used, groups, is_bw, settings)
     # BW frames are not measured; a roll group is all BW or all colour
     # and a roll value needs three measured frames, so BW frames get none.
@@ -172,7 +209,11 @@ def decide(
         look_stats_for(analysis, k)
         for analysis, (k, _) in zip(analyses, crossover, strict=True)
     ]
-    geometries = _roll_geometry(analyses, groups) if frames is None else frames
+    geometries = (
+        [review.geometry for review in _review(analyses, groups)]
+        if frames is None
+        else frames
+    )
     decisions: list[RollDecision] = []
     for index, group in enumerate(groups):
         regular = [
@@ -214,10 +255,13 @@ def exposure_findings(
     group its brightest channel sits (median over the frames) below
     BASE_TOO_DARK of the sensor range, so the picture uses only the noisy
     lower end. "over": it reaches BASE_CLIPPED, so the base (and with it
-    the colour) cannot be measured.
+    the colour) cannot be measured. A frame whose crop came with the file
+    is left out: its clearest part is picture, not necessarily film base.
     """
     per_group: dict[int, list[float]] = {}
     for analysis, decision in zip(analyses, decisions, strict=True):
+        if analysis.geometry.given:
+            continue
         per_group.setdefault(decision.group_id, []).append(10.0 ** -min(analysis.d_min))
     medians = [float(np.median(values)) for values in per_group.values()]
     findings: list[ExposureFinding] = []
@@ -255,13 +299,6 @@ def _group_tone(stats: Sequence[LookStats]) -> LookStats:
     values = np.array([(st.spread, st.chroma) for st in stats])
     spread, chroma = (float(v) for v in np.median(values, axis=0))
     return LookStats(spread=spread, chroma=chroma)
-
-
-def _group_is_bw(analysis: FrameAnalysis, members: Sequence[FrameAnalysis]) -> bool:
-    """Majority of the roll group decides; ties and singletons see colour/own."""
-    if len(members) < 2:
-        return analysis.is_bw
-    return sum(m.is_bw for m in members) * 2 > len(members)
 
 
 def _comparable_base(member: FrameAnalysis, exposures_known: bool) -> np.ndarray:
@@ -366,69 +403,155 @@ def _relative_size(geometry: FrameGeometry) -> tuple[float, float]:
     return geometry.size[0] / width, geometry.size[1] / width
 
 
-def _roll_geometry(
-    analyses: Sequence[FrameAnalysis], groups: Sequence[int]
-) -> list[FrameGeometry | None]:
-    """Frame per frame fitted to the roll's frame size, None = the frame's own.
+def _kind(geometry: FrameGeometry) -> _Kind:
+    return geometry.aspect, geometry.size[0] >= geometry.size[1]
 
-    All frames of a roll have the same size and format. A dark picture edge
-    (night sky, a black wall) looks like unexposed film, so a single frame
-    may be cut there, snap to a smaller format or find no border at all.
-    With at least ROLL_MIN_FRAMES confident frames of one format and
-    orientation in the group, their median size is the roll's frame size
-    (only frames within SIZE_TOLERANCE of it count). Two kinds of frames
-    of the group get that size, placed by their own frame edges
-    (FrameGeometry.fitted):
-    - a confident frame that is smaller by more than SIZE_TOLERANCE in one
-      direction and larger in none: it was cut; the roll's frame covers it.
-    - a frame that is not confident (the full film area was kept), if the
-      roll's frame lies on clear edges at both ends in both directions.
-    A confident frame that is larger in either direction is never touched:
-    it may be another format. A frame that cannot be placed stays as it is.
+
+def _format_sizes(
+    geometries: Sequence[FrameGeometry],
+) -> dict[_Kind, npt.NDArray[np.float64]]:
+    """Relative frame size per format the group's frames agree on.
+
+    A format (with its orientation) has a size if ROLL_MIN_FRAMES confident
+    frames of it lie within SIZE_TOLERANCE of their median: the median of
+    those. Formats in the order of their first frame.
     """
-    result: list[FrameGeometry | None] = [None] * len(analyses)
-    for group in set(groups):
-        indices = [i for i, g in enumerate(groups) if g == group]
-        confident = [
-            analyses[i].geometry for i in indices if analyses[i].geometry.confident
-        ]
-        if len(confident) < ROLL_MIN_FRAMES:
+    confident = [g for g in geometries if g.confident]
+    result: dict[_Kind, npt.NDArray[np.float64]] = {}
+    for kind in dict.fromkeys(_kind(g) for g in confident):
+        sizes = np.array([_relative_size(g) for g in confident if _kind(g) == kind])
+        if len(sizes) < ROLL_MIN_FRAMES:
             continue
-        kinds = Counter((g.aspect, g.size[0] >= g.size[1]) for g in confident)
-        (aspect, landscape), count = kinds.most_common(1)[0]
-        if count < ROLL_MIN_FRAMES:
-            continue
-        sizes = np.array(
-            [
-                _relative_size(g)
-                for g in confident
-                if (g.aspect, g.size[0] >= g.size[1]) == (aspect, landscape)
-            ]
-        )
         median = np.median(sizes, axis=0)
         close = np.all(np.abs(sizes / median - 1.0) <= SIZE_TOLERANCE, axis=1)
-        if int(close.sum()) < ROLL_MIN_FRAMES:
-            continue
-        roll_size = np.median(sizes[close], axis=0)
-        for i in indices:
-            own = analyses[i].geometry
-            relative = np.array(_relative_size(own))
-            if own.confident:
-                larger = np.any(relative > roll_size * (1.0 + SIZE_TOLERANCE))
-                smaller = np.any(relative < roll_size * (1.0 - SIZE_TOLERANCE))
-                if larger or not smaller:
-                    continue
-            width = float(own.source_shape[1])
-            size = (float(roll_size[0]) * width, float(roll_size[1]) * width)
-            fitted = own.fitted(size, aspect, need_edges=not own.confident)
-            if fitted is None:
-                continue
-            note = (
-                f"frame size of the roll ({aspect}) used instead of the frame's "
-                f"own ({own.aspect if own.confident else 'no format'})"
-            )
-            result[i] = replace(
-                fitted, reason="; ".join(filter(None, [own.reason, note]))
-            )
-            log.info("frame %d: %s", i, note)
+        if int(close.sum()) >= ROLL_MIN_FRAMES:
+            result[kind] = np.median(sizes[close], axis=0)
     return result
+
+
+def _majority_format(
+    geometries: Sequence[FrameGeometry], sizes: dict[_Kind, npt.NDArray[np.float64]]
+) -> _Kind | None:
+    """The roll's format: one with a size that at least FORMAT_MAJORITY of the
+    group's confident frames have. None without one (a mixed roll, a tie, a
+    roll of two or three frames)."""
+    kinds = [_kind(g) for g in geometries if g.confident]
+    for kind in sizes:
+        if kinds.count(kind) >= FORMAT_MAJORITY * len(kinds):
+            return kind
+    return None
+
+
+def _review(
+    analyses: Sequence[FrameAnalysis], groups: Sequence[int]
+) -> list[FrameReview]:
+    result = [FrameReview()] * len(analyses)
+    for group in sorted(set(groups)):
+        indices = [i for i, g in enumerate(groups) if g == group]
+        reviews = _review_group([analyses[i].geometry for i in indices])
+        for i, review in zip(indices, reviews, strict=True):
+            result[i] = review
+            if review.geometry is not None:
+                log.info("frame %d: %s", i, review.geometry.reason.split("; ")[-1])
+    return result
+
+
+def _review_group(geometries: Sequence[FrameGeometry]) -> list[FrameReview]:
+    """The crop of each frame of one roll group, seen against the others.
+
+    All frames of a roll have the same size and format, unless the roll is
+    mixed (a camera with a format mask, two cameras with the same film). A
+    dark picture edge (night sky, a black wall) looks like unexposed film,
+    so a single frame may be cut there, snap to a smaller format or find no
+    border at all; a gap that was not seen takes the neighbouring frame in,
+    and the frame snaps to a wider format.
+
+    A format (with its orientation) has a size if ROLL_MIN_FRAMES confident
+    frames of it agree within SIZE_TOLERANCE (their median). It is the
+    roll's format if at least FORMAT_MAJORITY of the group's confident
+    frames have it; a group without such a format (a mixed roll, a tie, two
+    or three frames) has none, and nothing below that needs it happens.
+
+    - A confident frame of a format with a size is compared to that size
+      only, whatever the majority (a second format of a mixed roll is left
+      alone). Smaller by more than SIZE_TOLERANCE in one direction and
+      larger in none: it was cut, the format's frame is put around it
+      ("roll size"). Otherwise it stays; further than SIZE_NOTE_TOLERANCE
+      from the size it is named ("size differs").
+    - A confident frame of a format without a size, in a group with a
+      roll's format, is an outlier. Smaller in one direction and larger in
+      none: the roll's frame is put around it ("roll size"); this only adds
+      picture. Otherwise the roll's frame would cut picture away, so it must
+      show itself (FrameGeometry.fitted_format): then it is used ("roll
+      format"). A frame that cannot be placed either way keeps its own crop
+      but is no longer confident ("format unsure").
+    - A frame that is not confident (the full film area was kept) gets the
+      roll's frame if that lies on clear edges at both ends in both
+      directions ("roll size").
+    Frames are placed by their own edges (FrameGeometry.fitted).
+
+    A crop that came with the file (FrameGeometry.given) is somebody's
+    choice of a picture, not a measured frame: it has no vote on the roll's
+    format and sizes, and the roll never changes it.
+    """
+    measured = [g for g in geometries if not g.given]
+    sizes = _format_sizes(measured)
+    majority = _majority_format(measured, sizes)
+    return [
+        FrameReview() if own.given else _review_frame(own, sizes, majority)
+        for own in geometries
+    ]
+
+
+def _review_frame(
+    own: FrameGeometry,
+    sizes: dict[_Kind, npt.NDArray[np.float64]],
+    majority: _Kind | None,
+) -> FrameReview:
+    same = own.confident and _kind(own) in sizes
+    reference = _kind(own) if same else majority
+    if reference is None:
+        return FrameReview()
+    aspect, roll_size = reference[0], sizes[reference]
+    relative = np.array(_relative_size(own))
+    width = float(own.source_shape[1])
+    size = (float(roll_size[0]) * width, float(roll_size[1]) * width)
+    finding: FrameFinding = "roll size"
+    if own.confident:
+        larger = bool(np.any(relative > roll_size * (1.0 + SIZE_TOLERANCE)))
+        smaller = bool(np.any(relative < roll_size * (1.0 - SIZE_TOLERANCE)))
+        cut = smaller and not larger
+        fitted = None
+        if cut:
+            fitted = own.fitted(size, aspect, need_edges=False)
+        elif not same:
+            fitted = own.fitted_format(size, aspect, SIZE_TOLERANCE)
+            finding = "roll format"
+        if fitted is None and same:
+            off = bool(np.any(np.abs(relative / roll_size - 1.0) > SIZE_NOTE_TOLERANCE))
+            return FrameReview(finding="size differs" if off else "")
+        if fitted is None:
+            note = (
+                f"format ({own.aspect}) is not the roll's ({aspect}) and the "
+                "roll's frame was not found in the picture: crop uncertain"
+            )
+            unsure = replace(
+                own, confident=False, reason="; ".join(filter(None, [own.reason, note]))
+            )
+            return FrameReview(unsure, "format unsure", own.aspect, aspect)
+    else:
+        fitted = own.fitted(size, aspect, need_edges=True)
+        if fitted is None:
+            return FrameReview()
+    if finding == "roll format":
+        note = (
+            f"format of the roll ({aspect}) found in the picture and used "
+            f"instead of the frame's own ({own.aspect})"
+        )
+    else:
+        note = (
+            f"frame size of the roll ({aspect}) used instead of the frame's "
+            f"own ({own.aspect if own.confident else 'no format'})"
+        )
+    fitted = replace(fitted, reason="; ".join(filter(None, [own.reason, note])))
+    return FrameReview(fitted, finding, own.aspect, aspect)

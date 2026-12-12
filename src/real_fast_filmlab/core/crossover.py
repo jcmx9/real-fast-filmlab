@@ -3,8 +3,11 @@
 The three dye layers of a colour negative have slightly different gradation
 curves. Film base (x = 0) and white point (x = 1) are neutral after the
 channel normalisation, the mid-tones are not. Per frame, pixels whose green
-sits at mid-grey (x_G about 0.5) give the median red and blue there; the
-exponent k = ln 0.5 / ln mid moves those mids back to 0.5 (x' = x ** k).
+sits at mid-grey (x_G about 0.5) give the median of red, green and blue
+there; the exponent k = ln mid_G / ln mid moves the mids of red and blue
+onto the one of green (x' = x ** k). Measured against green and not against
+0.5: where in the band the tones of a motif pile up says nothing about the
+layers, and neutral pixels must come out with k = 1.
 The roll damps motif colour: the roll's exponent (limited widely, it rests
 on many frames) is multiplied by half of the frame's own deviation from it
 (limited narrowly, a single frame may show motif colour).
@@ -77,10 +80,11 @@ def frame_mids(sample: DensitySample, d_min: Triple, d_white: Triple) -> Triple 
 
 
 def steepness(mids: Triple) -> Triple:
-    """Exponent k per channel that maps the mid of R and B to 0.5; G keeps 1."""
+    """Exponent k per channel that maps the mid of R and B to G's; G keeps 1."""
+    green = math.log(min(max(mids[1], MID_CLIP[0]), MID_CLIP[1]))
 
     def k(mid: float) -> float:
-        return math.log(0.5) / math.log(min(max(mid, MID_CLIP[0]), MID_CLIP[1]))
+        return green / math.log(min(max(mid, MID_CLIP[0]), MID_CLIP[1]))
 
     return (k(mids[0]), 1.0, k(mids[2]))
 
@@ -89,15 +93,16 @@ def roll_mids(mids: Sequence[Triple]) -> Triple | None:
     """Group median of the frame mids, if the roll agrees (else None).
 
     Needs ROLL_MIN_FRAMES measured frames, and for R and for B at least
-    ROLL_AGREEMENT of them on the same side of 0.5 as the group median.
+    ROLL_AGREEMENT of them on the same side of their green mid as the group
+    median is of its own.
     """
     if len(mids) < ROLL_MIN_FRAMES:
         return None
     values = np.asarray(mids, np.float64)
     median = np.median(values, axis=0)
     for channel in (0, 2):
-        side = np.sign(values[:, channel] - 0.5)
-        share = float(np.mean(side == np.sign(median[channel] - 0.5)))
+        side = np.sign(values[:, channel] - values[:, 1])
+        share = float(np.mean(side == np.sign(median[channel] - median[1])))
         if share < ROLL_AGREEMENT:
             return None
     return (float(median[0]), float(median[1]), float(median[2]))

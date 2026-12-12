@@ -45,7 +45,7 @@ type Runner = Callable[..., subprocess.CompletedProcess[Any]]
 
 def _dry_run(command: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
     """Stand-in runner for RFFILMLAB_HOME runs: report, never execute."""
-    typer.echo(f"[{paths.HOME_ENV}] would run: {shlex.join(command)}")
+    typer.echo(f"[{paths.HOME_ENV}] würde ausführen: {shlex.join(command)}")
     return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
 
 
@@ -185,7 +185,7 @@ def install(
             stderr_text = (
                 last_exc.stderr.decode("utf-8", errors="replace")
                 if last_exc and last_exc.stderr
-                else "(no stderr)"
+                else "(keine Fehlerausgabe)"
             )
             raise ServiceError(
                 f"Der Dienst ließ sich nicht starten (launchctl): {stderr_text}"

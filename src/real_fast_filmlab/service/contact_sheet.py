@@ -2,7 +2,8 @@
 
 import io
 import logging
-from collections.abc import Mapping, Sequence
+import unicodedata
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -58,11 +59,65 @@ def _font() -> Font:
         return ImageFont.load_default()
 
 
+DIAERESIS = "\N{COMBINING DIAERESIS}"
+DOT = 2  # pixels: size of a dot of an umlaut, and its distance to the letter
+
+
+def _letters(text: str, font: Font) -> tuple[str, list[int]]:
+    """`text` in letters the font can draw, and which of them get two dots.
+
+    Pillow's built-in font has no accented letters: an umlaut is drawn as
+    its base letter with two dots above (see _draw_text), "ß" as "ss", and
+    any other accent is left off. A letter the font has stays as it is.
+    """
+    missing = font.getmask("\uffff").getbbox(), bytes(font.getmask("\uffff"))
+    shown: list[str] = []
+    dotted: list[int] = []
+    for char in text:
+        mask = font.getmask(char)
+        if (mask.getbbox(), bytes(mask)) != missing or char.isspace():
+            shown.append(char)
+            continue
+        if char == "ß":
+            shown.extend("ss")
+            continue
+        parts = unicodedata.normalize("NFD", char)
+        if DIAERESIS in parts[1:]:
+            dotted.append(len(shown))
+        shown.append(parts[0])
+    return "".join(shown), dotted
+
+
+def _draw_text(
+    draw: ImageDraw.ImageDraw,
+    position: tuple[int, int],
+    text: str,
+    font: Font,
+    fill: tuple[int, int, int],
+) -> None:
+    """Draw `text` (as _letters gives it), umlauts with their two dots."""
+    shown, dotted = _letters(text, font)
+    x, y = position
+    draw.text((x, y), shown, fill=fill, font=font)
+    for index in dotted:
+        left = x + font.getlength(shown[:index])
+        box_left, top, box_right, _ = font.getbbox(shown[index])
+        width = box_right - box_left
+        for share in (0.25, 0.75):
+            dot_x = round(left + box_left + share * width - DOT / 2)
+            dot_y = y + top - 2 * DOT
+            draw.rectangle((dot_x, dot_y, dot_x + DOT - 1, dot_y + DOT - 1), fill=fill)
+
+
+def _width(text: str, font: Font) -> float:
+    return float(font.getlength(_letters(text, font)[0]))
+
+
 def _label(text: str, font: Font, width: int) -> str:
     """`text`, shortened with an ellipsis until it fits `width` pixels."""
-    if font.getlength(text) <= width:
+    if _width(text, font) <= width:
         return text
-    while text and font.getlength(text + ELLIPSIS) > width:
+    while text and _width(text + ELLIPSIS, font) > width:
         text = text[:-1]
     return text + ELLIPSIS
 
@@ -80,13 +135,16 @@ def _thumbnail(path: Path) -> Image.Image | None:
 
 
 def render_sheet(
-    jpegs: Sequence[Path], notes: Mapping[Path, str] | None = None
+    jpegs: Sequence[Path],
+    notes: Mapping[Path, str] | None = None,
+    plain: Collection[Path] = (),
 ) -> Image.Image:
     """Fixed grid, sorted by file name; each cell a thumbnail and its name.
 
     A picture with a note (`notes`: what to check, e.g. an uncertain crop)
     gets a coloured frame and the note under its name; a sheet without any
-    note looks as it always did.
+    note looks as it always did. The note of a picture in `plain` only
+    informs: it stands there in the colour of the name, without a frame.
     """
     notes = {p: n for p, n in (notes or {}).items() if n and p in set(jpegs)}
     ordered = sorted(jpegs, key=lambda p: (p.name.casefold(), p.name))
@@ -111,22 +169,25 @@ def render_sheet(
             )
             sheet.paste(thumb, offset)
         label = _label(path.name, font, cell_w)
-        text_x = x + (cell_w - int(font.getlength(label))) // 2
-        draw.text((text_x, y + THUMB_SIZE[1] + 6), label, fill=TEXT_COLOR, font=font)
+        text_x = x + (cell_w - int(_width(label, font))) // 2
+        _draw_text(draw, (text_x, y + THUMB_SIZE[1] + 6), label, font, TEXT_COLOR)
         note = notes.get(path)
         if note:
-            draw.rectangle(
-                (x, y, x + THUMB_SIZE[0] - 1, y + THUMB_SIZE[1] - 1),
-                outline=NOTE_COLOR,
-                width=NOTE_FRAME,
-            )
+            marked = path not in plain
+            if marked:
+                draw.rectangle(
+                    (x, y, x + THUMB_SIZE[0] - 1, y + THUMB_SIZE[1] - 1),
+                    outline=NOTE_COLOR,
+                    width=NOTE_FRAME,
+                )
             text = _label(note, font, cell_w)
-            note_x = x + (cell_w - int(font.getlength(text))) // 2
-            draw.text(
+            note_x = x + (cell_w - int(_width(text, font))) // 2
+            _draw_text(
+                draw,
                 (note_x, y + THUMB_SIZE[1] + LABEL_HEIGHT),
                 text,
-                fill=NOTE_COLOR,
-                font=font,
+                font,
+                NOTE_COLOR if marked else TEXT_COLOR,
             )
     return sheet
 
@@ -137,13 +198,15 @@ def write_contact_sheet(
     now: datetime | None = None,
     written: list[Path] | None = None,
     notes: Mapping[Path, str] | None = None,
+    plain: Collection[Path] = (),
 ) -> list[Path]:
     """Write the contact sheet(s) of `jpegs` into `photos_dir` (atomically).
 
     Up to SHEET_MAX_PICTURES pictures make one sheet; more are split, in name
     order, into "Teil 1", "Teil 2", ... Each part is appended to `written` as
     soon as it is on disk, so a caller still knows the finished parts when a
-    later one fails. `notes` mark pictures worth checking (see render_sheet).
+    later one fails. `notes` mark pictures worth checking, except those in
+    `plain` (see render_sheet).
     """
     ordered = sorted(jpegs, key=lambda p: (p.name.casefold(), p.name))
     chunks = [
@@ -153,7 +216,7 @@ def write_contact_sheet(
     stamp = now or datetime.now()
     written = [] if written is None else written
     for number, chunk in enumerate(chunks, start=1):
-        sheet = render_sheet(chunk, notes)
+        sheet = render_sheet(chunk, notes, plain)
         buffer = io.BytesIO()
         sheet.save(buffer, format="JPEG", quality=QUALITY)
         data = buffer.getvalue()

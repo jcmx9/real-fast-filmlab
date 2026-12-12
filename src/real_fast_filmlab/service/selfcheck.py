@@ -55,7 +55,7 @@ def state_path() -> Path:
 def check_folders(cfg: Config) -> list[Problem]:
     """Each folder exists (or can be created) and is writable."""
     problems: list[Problem] = []
-    for folder in cfg.require_dirs():
+    for folder in cfg.folders():
         try:
             ensure_folder(folder)
         except FolderError as exc:
@@ -69,11 +69,11 @@ def check_folders(cfg: Config) -> list[Problem]:
 
 
 def check_space(cfg: Config, usage: DiskUsage = shutil.disk_usage) -> list[Problem]:
-    """Warn below LOW_SPACE_BYTES on the drive of the Negative or photos folder."""
-    negative, _archive, photos = cfg.require_dirs()
+    """Warn below LOW_SPACE_BYTES on the drive of an input or the photos folder."""
+    _negative, _archive, photos = cfg.require_dirs()
     problems: list[Problem] = []
     seen: set[int] = set()
-    for folder in (negative, photos):
+    for folder in (*(folder for _film, folder in cfg.inputs()), photos):
         try:
             device = folder.stat().st_dev
             free = usage(folder)[2]
@@ -189,15 +189,31 @@ def _save_reported(path: Path, names: set[str]) -> None:
         log.warning("Cannot save the self-check state %s: %s", path, exc)
 
 
+def _all_error_files(cfg: Config) -> dict[Path, set[str]] | None:
+    """The `_Fehler` files of every input folder, as the record names them.
+
+    A file of the colour input is recorded under its name, one of another
+    input with the film in front (`bw:name`). None if a folder cannot be
+    read.
+    """
+    found: dict[Path, set[str]] = {}
+    for film, negative in cfg.inputs():
+        names = _error_files(negative)
+        if names is None:
+            return None
+        prefix = "" if film == "color" else f"{film}:"
+        found[negative] = {prefix + name for name in names}
+    return found
+
+
 def remember_error_files(cfg: Config, state: Path | None = None) -> None:
     """Mark every file now in `_Fehler` as reported (shared by runs and service).
 
-    Nothing is changed when the folder cannot be listed.
+    Nothing is changed when a folder cannot be listed.
     """
-    negative, _archive, _photos = cfg.require_dirs()
-    current = _error_files(negative)
-    if current is not None:
-        _save_reported(state or state_path(), current)
+    found = _all_error_files(cfg)
+    if found is not None:
+        _save_reported(state or state_path(), set().union(*found.values()))
 
 
 def check_error_files(cfg: Config, state: Path | None = None) -> list[Problem]:
@@ -206,24 +222,27 @@ def check_error_files(cfg: Config, state: Path | None = None) -> list[Problem]:
     One record for single runs and the service: a file reported by one of
     them (in its result or by this check) is not reported by the other.
     """
-    negative, _archive, _photos = cfg.require_dirs()
-    current = _error_files(negative)
-    if current is None:  # keep the record as it is
+    found = _all_error_files(cfg)
+    if found is None:  # keep the record as it is
         return []
     path = state or state_path()
-    new = sorted(current - _load_reported(path))
-    _save_reported(path, current)
-    if not new:
-        return []
-    count = len(new)
-    files = "neue Datei" if count == 1 else "neue Dateien"
-    return [
-        Problem(
-            "errors:" + "/".join(new),
-            f"{count} {files} in {negative.name}/{ERROR_DIR} – der Grund steht "  # noqa: RUF001  # German typographic dash is intended
-            "jeweils in der .txt-Datei daneben.",
+    reported = _load_reported(path)
+    _save_reported(path, set().union(*found.values()))
+    problems: list[Problem] = []
+    for negative, current in found.items():
+        new = sorted(current - reported)
+        if not new:
+            continue
+        count = len(new)
+        files = "neue Datei" if count == 1 else "neue Dateien"
+        problems.append(
+            Problem(
+                "errors:" + "/".join(new),
+                f"{count} {files} in {negative.name}/{ERROR_DIR} – der Grund steht "  # noqa: RUF001  # German typographic dash is intended
+                "jeweils in der .txt-Datei daneben.",
+            )
         )
-    ]
+    return problems
 
 
 def self_check(

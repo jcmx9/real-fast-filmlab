@@ -1,12 +1,97 @@
 """Atomic file writes and names that are taken exclusively, never replaced."""
 
+import contextlib
 import errno
+import hashlib
+import logging
 import os
 import secrets
-from collections.abc import Callable, Iterator
+import stat
+from collections.abc import Callable, Iterator, Mapping
+from contextvars import ContextVar
 from pathlib import Path
 
+log = logging.getLogger(__name__)
+
 TEMP_MARKER = ".tmp."
+
+# What tells a file from any other that later has its name: device, inode,
+# size, modification time and status-change time, the times in nanoseconds.
+type OutputId = tuple[int, int, int, int, int]
+
+_published: ContextVar[dict[Path, OutputId | None] | None] = ContextVar(
+    "published", default=None
+)
+
+
+def output_id_of(info: os.stat_result) -> OutputId | None:
+    """The identity in `info`; None for a link, a folder or no inode number."""
+    if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+        return None
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def output_id(path: Path) -> OutputId | None:
+    """The identity of the regular file `path`, links not followed.
+
+    None if it cannot be told (no such file, a link, a folder, no access, a
+    file system without inode numbers): such a file is never taken for ours.
+    """
+    try:
+        return output_id_of(path.lstat())
+    except OSError:
+        return None
+
+
+def as_output_id(value: object) -> OutputId | None:
+    """`value` as an identity if it is a complete one (as read from a file)."""
+    if not isinstance(value, list | tuple) or len(value) != 5:
+        return None
+    if any(type(part) is not int or part < 0 for part in value):
+        return None
+    device, inode, size, modified, changed = value
+    return (device, inode, size, modified, changed) if inode else None
+
+
+@contextlib.contextmanager
+def publications() -> Iterator[dict[Path, OutputId | None]]:
+    """Collect the identity of every file `atomic_write` names in the block.
+
+    The identity belongs to the file this code wrote: inode, size,
+    modification time and content are those of the temp file before it got
+    its name, not those of whatever has the name afterwards. None if that
+    could not be established (replaced or edited right away, unreadable).
+    Per thread (context): writers of other threads are not collected.
+    """
+    collected: dict[Path, OutputId | None] = {}
+    token = _published.set(collected)
+    try:
+        yield collected
+    finally:
+        _published.reset(token)
+
+
+def remove_outputs(written: Mapping[Path, OutputId | None]) -> None:
+    """Delete those of `written` that still are the files we published.
+
+    A path alone proves nothing: a file without identity, or whose identity
+    is no longer the recorded one (replaced, rewritten, a link), stays. A
+    deletion that fails is logged and never raised: this runs while another
+    error is on its way.
+    """
+    for path, identity in written.items():
+        if identity is None or output_id(path) != identity:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.debug("Cannot remove the unfinished %s: %s", path.name, exc)
 
 
 def candidate_names(directory: Path, name: str) -> Iterator[Path]:
@@ -19,25 +104,16 @@ def candidate_names(directory: Path, name: str) -> Iterator[Path]:
         n += 1
 
 
-def claim(path: Path) -> bool:
-    """Create `path` as an empty file; False if the name is taken.
-
-    The check and the creation are one step of the file system (O_EXCL), so
-    two processes never both get the name.
-    """
+def _reserve(path: Path) -> os.stat_result | None:
+    """Create `path` as an empty file; its state, or None if the name is taken."""
     try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
-        return False
-    return True
-
-
-def claim_free_name(directory: Path, name: str) -> Path:
-    """Reserve the first free of `name`, `stem_2.ext`, ...: an empty file."""
-    for candidate in candidate_names(directory, name):
-        if claim(candidate):
-            return candidate
-    raise AssertionError("unreachable")  # pragma: no cover
+        return None
+    try:
+        return os.fstat(handle)
+    finally:
+        os.close(handle)
 
 
 def place_exclusive(source: Path, target: Path) -> None:
@@ -53,17 +129,37 @@ def place_exclusive(source: Path, target: Path) -> None:
     except FileExistsError:
         raise
     except OSError:
-        if not claim(target):
-            raise FileExistsError(
-                errno.EEXIST, os.strerror(errno.EEXIST), str(target)
-            ) from None
-        try:
-            os.replace(source, target)
-        except BaseException:
-            target.unlink(missing_ok=True)  # give the reserved name back
-            raise
+        rename_exclusive(source, target)
         return
     source.unlink()
+
+
+def rename_exclusive(source: Path, target: Path) -> None:
+    """Rename `source` to `target` on a drive without hard links.
+
+    FileExistsError if `target` exists; `source` then stays. The name is
+    reserved by an empty file, which the renamed file replaces. A
+    reservation that somebody replaced by a file of their own is neither
+    overwritten (FileExistsError) nor removed when the rename fails. What
+    remains is the moment between this look and the rename itself.
+    """
+    reserved = _reserve(target)
+    if reserved is None:
+        raise _taken(target)
+    ours = output_id_of(reserved)
+    try:
+        if ours is not None and output_id(target) != ours:
+            raise _taken(target)
+        os.replace(source, target)
+    except BaseException:
+        # give the reserved name back, unless somebody's file has it now:
+        # theirs, or `source` itself if the rename did happen
+        remove_outputs({target: ours})
+        raise
+
+
+def _taken(target: Path) -> FileExistsError:
+    return FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
 
 
 def atomic_write(
@@ -88,9 +184,11 @@ def atomic_write(
         path.parent.mkdir(parents=True, exist_ok=True)
     token = f"{os.getpid()}.{secrets.token_hex(4)}"
     tmp = path.with_name(f".{path.stem}{TEMP_MARKER}{token}{path.suffix}")
+    collected = _published.get()
     try:
         write(tmp)
         _flush(tmp)
+        ours = _written(tmp) if collected is not None else None
         if exclusive:
             place_exclusive(tmp, path)
         else:
@@ -98,6 +196,97 @@ def atomic_write(
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    if collected is not None:
+        collected[path] = _published_id(path, ours)
+
+
+# What is known of a file before it gets its name: device, inode, size and
+# modification time, and a digest of its content.
+type _Written = tuple[tuple[int, int, int, int], bytes]
+
+
+def _digest(path: Path) -> bytes | None:
+    """A digest of the content of the regular file `path`, links not followed.
+
+    None if it cannot be read, or if the file read is not the one `path`
+    names before and after the reading.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        before = output_id(path)
+        handle = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        with open(handle, "rb", closefd=False) as stream:
+            digest = hashlib.file_digest(stream, "blake2b").digest()
+        read = output_id_of(os.fstat(handle))
+    except OSError:
+        return None
+    finally:
+        os.close(handle)
+    return digest if before is not None and read == before else None
+
+
+def content_digest(path: Path) -> bytes | None:
+    """A digest of the content of the regular file `path`; None in any doubt.
+
+    Links are not followed, and the file read must be the one `path` names
+    before and after the reading.
+    """
+    return _digest(path)
+
+
+def handle_digest(handle: int) -> bytes | None:
+    """A digest of the whole content of the open file `handle`; None on error."""
+    try:
+        os.lseek(handle, 0, os.SEEK_SET)
+        with open(handle, "rb", closefd=False) as stream:
+            return hashlib.file_digest(stream, "blake2b").digest()
+    except OSError:
+        return None
+
+
+def verified_id(path: Path, digest: bytes) -> OutputId | None:
+    """The identity of `path` if its content has `digest`, else None.
+
+    The identity is the state seen before the reading and again after it,
+    so it stands for exactly the content that was read.
+    """
+    identity = output_id(path)
+    if identity is None or _digest(path) != digest or output_id(path) != identity:
+        return None
+    return identity
+
+
+def _written(tmp: Path) -> _Written | None:
+    """State and content of the finished temp file; None if not to be told."""
+    identity = output_id(tmp)
+    digest = _digest(tmp)
+    if identity is None or digest is None or output_id(tmp) != identity:
+        return None
+    return identity[:4], digest
+
+
+def _published_id(path: Path, ours: _Written | None) -> OutputId | None:
+    """The identity of `path` if it provably still is the file written.
+
+    Link and rename keep inode, size, modification time and content; they
+    may change the status-change time, which is therefore only taken now.
+    A file with another inode was put there by somebody else; one of
+    another size or modification time was edited in place. An edit that
+    kept both shows in the content, which is read back. The identity is
+    the state seen before the reading and again after it: what changes
+    later no longer has it. In any doubt None: the file is never removed.
+    """
+    if ours is None:
+        return None
+    identity = output_id(path)
+    if identity is None or identity[:4] != ours[0]:
+        return None
+    if _digest(path) != ours[1] or output_id(path) != identity:
+        return None
+    return identity
 
 
 def _flush(path: Path) -> None:

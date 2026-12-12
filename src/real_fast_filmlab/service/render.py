@@ -39,6 +39,7 @@ from real_fast_filmlab.core.look import apply_look_linear, apply_look_params
 from real_fast_filmlab.core.metadata import describe
 from real_fast_filmlab.core.rolls import RollDecision
 from real_fast_filmlab.fileio import flatfield, raw_loader
+from real_fast_filmlab.fileio.atomic import OutputId, publications, remove_outputs
 from real_fast_filmlab.fileio.dng_writer import write_dng
 from real_fast_filmlab.fileio.exiftool import ExifTool
 from real_fast_filmlab.fileio.raster_writer import write_jpeg, write_tiff
@@ -123,6 +124,9 @@ def develop(
     """
     gamma = cfg.gamma_bw if decision.is_bw else cfg.gamma_color
     geometry = decision.geometry or analysis.geometry
+    if geometry == analysis.geometry:
+        # the roll's frame, measured again: the clear rim was measured in it
+        geometry = analysis.geometry
     params = ToneParams(
         d_min=decision.d_min_used,
         d_white=decision.d_white_used or analysis.d_white,
@@ -133,16 +137,24 @@ def develop(
     # rotate the densities, not the positive: dust and the holder are a few
     # density units from the picture there, but thousands of times brighter
     # in the unclipped positive, where a sharp filter would ring visibly
+    rgb = raw.take_rgb()
     density = deskew(
-        to_density(raw.take_rgb(), inplace=True),
+        to_density(rgb, inplace=True),
         geometry.angle_deg,
         interpolation=PICTURE_INTERPOLATION,
+        center=geometry.pivot((rgb.shape[0], rgb.shape[1])),
     )
+    del rgb
     linear = density_to_linear(density, params)
-    crop = geometry.crop_rect((linear.shape[0], linear.shape[1]))
+    shape = (linear.shape[0], linear.shape[1])
+    crop = geometry.crop_rect(shape, cfg.crop_inset)
+    # the black point is measured where pass 1 measured: in the frame less
+    # its full margin, whatever the crop cuts in the end
+    window = geometry.crop_rect(shape, cfg.crop_inset, trimmed=False)
+    _, window = orient(np.empty((*shape, 0), np.uint8), window, cfg.rotate, cfg.mirror)
     linear, crop = orient(linear, crop, cfg.rotate, cfg.mirror)
     # the DNG keeps values outside 0-1; TIFF/JPEG use them limited to 0-1
-    black = black_point(linear, crop.inner(cfg.measure_inset))
+    black = black_point(linear, window.inner(cfg.measure_inset))
     apply_black_point(linear, black, clip=False)
     if decision.is_bw:
         # average first, limit afterwards (srgb_encode clips): the BW DNG,
@@ -212,13 +224,16 @@ def render(
     cfg: Config,
     outputs: OutputPaths,
     exiftool: ExifTool,
-    on_written: Callable[[Path], None] | None = None,
+    on_written: Callable[[Path, OutputId | None], None] | None = None,
 ) -> str:
     """Load, develop and write all outputs of one file; returns the description.
 
-    An output is never written over an existing file (FileExistsError; the
-    outputs written before are removed). `on_written` is told each output
-    as soon as it has its name.
+    An output is never written over an existing file (FileExistsError).
+    After a failure the outputs written before are removed, but only those
+    that still are the files written here: one that was replaced or
+    rewritten in the meantime stays. `on_written` is told each output as
+    soon as it has its name, with the identity of the file that was written
+    (None if that is not known: such a file is never removed).
 
     Memory: the RAW buffer is consumed by develop, the full-size linear image
     is dropped right after the DNG, before TIFF/JPEG are produced.
@@ -249,49 +264,53 @@ def render(
     # values outside 0-1 (see apply_look_linear)
     corrected = apply_look_params(srgb, decision.look)
     del srgb
-    written: list[Path] = []
+    written: dict[Path, OutputId | None] = {}
 
     def done(path: Path) -> None:
-        written.append(path)
+        # the identity the writer gave the file, not that of whatever has
+        # the name by now
+        written[path] = published.get(path)
         if on_written is not None:
-            on_written(path)
+            on_written(path, written[path])
 
     try:
-        if outputs.dng is not None:
-            if decision.is_bw:
-                apply_look_linear(linear, decision.look)
-            else:
-                apply_look_linear(linear, decision.look, camera_to_srgb_matrix(matrix))
-            if linear.ndim == 2:
-                linear = np.repeat(linear[..., None], 3, axis=2)
-            write_dng(
-                outputs.dng,
-                linear,
-                crop=crop,
-                preview=make_preview(corrected),
-                xyz_to_cam=matrix,
-                camera=camera,
+        with publications() as published:
+            if outputs.dng is not None:
+                if decision.is_bw:
+                    apply_look_linear(linear, decision.look)
+                else:
+                    apply_look_linear(
+                        linear, decision.look, camera_to_srgb_matrix(matrix)
+                    )
+                if linear.ndim == 2:
+                    linear = np.repeat(linear[..., None], 3, axis=2)
+                write_dng(
+                    outputs.dng,
+                    linear,
+                    crop=crop,
+                    preview=make_preview(corrected),
+                    xyz_to_cam=matrix,
+                    camera=camera,
+                    description=description,
+                    integer=cfg.dng_finder_preview,
+                )
+                done(outputs.dng)
+            del linear
+            if outputs.tiff is not None:
+                write_tiff(outputs.tiff, corrected, description=description)
+                done(outputs.tiff)
+            if cfg.jpeg_sharpen:
+                sharpen(corrected)
+            write_jpeg(
+                outputs.jpeg,
+                corrected,
                 description=description,
-                integer=cfg.dng_finder_preview,
+                quality=cfg.jpeg_quality,
             )
-            done(outputs.dng)
-        del linear
-        if outputs.tiff is not None:
-            write_tiff(outputs.tiff, corrected, description=description)
-            done(outputs.tiff)
-        if cfg.jpeg_sharpen:
-            sharpen(corrected)
-        write_jpeg(
-            outputs.jpeg,
-            corrected,
-            description=description,
-            quality=cfg.jpeg_quality,
-        )
-        done(outputs.jpeg)
-        if exiftool.available and not exiftool.copy_metadata(source, written):
-            log.warning("%s: EXIF metadata could not be copied", source.name)
+            done(outputs.jpeg)
+            if exiftool.available and not exiftool.copy_metadata(source, list(written)):
+                log.warning("%s: EXIF metadata could not be copied", source.name)
     except BaseException:
-        for path in written:
-            path.unlink(missing_ok=True)
+        remove_outputs(written)
         raise
     return description

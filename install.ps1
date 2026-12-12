@@ -1,11 +1,12 @@
 # Installer for real-fast-filmlab (rffilmlab) on Windows (PowerShell 5.1+).
 #
-#   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1 | iex"
-#   powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1))) -OhneDienst"
-#   powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1))) -Uninstall"
+#   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1 -OutFile install.ps1; .\install.ps1"
+#   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1 -OutFile install.ps1; .\install.ps1 -OhneDienst"
+#   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1 -OutFile install.ps1; .\install.ps1 -Uninstall"
 #
 # Besides the background service it creates the Start menu entry "Negative
-# entwickeln" that processes the Negative folder once and shows the result.
+# entwickeln" that processes the input folders (colour negatives,
+# black-and-white negatives) once and shows the result.
 #
 # Options -OhneDng, -OhneTiff, -OhneKontaktabzug and -OhneDienst set the
 # switch of the same meaning in the config to false. A run without an option
@@ -25,7 +26,8 @@
 #   RFFILMLAB_EXIFTOOL_SITE   download site for exiftool instead of exiftool.org
 #
 # The file is kept ASCII-only (umlauts via [char]) so it parses identically
-# via "irm | iex", -File and in Windows PowerShell 5.1 without a BOM.
+# as a downloaded file, as a script block and in Windows PowerShell 5.1
+# without a BOM.
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Interactive installer output for the user.')]
 [CmdletBinding()]
 param(
@@ -42,7 +44,7 @@ $script:CallerProgress = $ProgressPreference
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is very slow with progress in 5.1
 
-$script:Version = '26.11.3'
+$script:Version = '26.12.0'
 $script:AppName = 'real-fast-filmlab'
 $script:RepoUrl = 'https://github.com/jcmx9/real-fast-filmlab'
 $script:RawUrl = 'https://raw.githubusercontent.com/jcmx9/real-fast-filmlab'
@@ -54,6 +56,7 @@ $script:UserAgent = 'rffilmlab-installer'  # a browser-like agent gets an HTML p
 $script:ae = [char]0x00E4
 $script:oe = [char]0x00F6
 $script:ue = [char]0x00FC
+$script:sz = [char]0x00DF
 $script:lq = [char]0x201E
 $script:rq = [char]0x201C
 $script:Check = [char]0x2713
@@ -454,7 +457,10 @@ function Initialize-Folder {
     try {
         $arguments = @(
             'config', 'init',
-            '--negative', (Join-Path -Path $base -ChildPath 'Negative'),
+            # a config that exists keeps its folders; the folder for
+            # black-and-white film is put beside the one for colour film by
+            # the program
+            '--negative', (Join-Path -Path $base -ChildPath 'Negative Farbe'),
             '--photos', (Join-Path -Path $base -ChildPath 'Fotos'),
             '--archive', (Join-Path -Path $base -ChildPath 'Archiv'))
         foreach ($switch in $script:OffSwitches) { $arguments += @('--off', $switch) }
@@ -586,10 +592,27 @@ function Add-Shortcut {
     Write-Info "$script:Check Verkn$($script:ue)pfung $($script:lq)$Name$($script:rq) auf dem Schreibtisch."
 }
 
+function Remove-ShortcutUnderAnotherName {
+    param([string]$Key, [string]$Link)
+    # The link recorded for $Key has another name than $Link and is still
+    # ours: it goes, $Link takes its place.
+    $recorded = Read-State -Key $Key
+    if (-not $recorded -or $recorded -eq $Link -or -not $recorded.EndsWith('.lnk')) { return }
+    if (-not (Test-Path -LiteralPath $recorded)) { return }
+    $current = (New-Object -ComObject WScript.Shell).CreateShortcut($recorded).TargetPath
+    if ($current -eq (Read-State -Key "$($Key)_target")) {
+        Remove-Item -LiteralPath $recorded -Force
+        Clear-StateKey -Key $Key
+        Clear-StateKey -Key "$($Key)_target"
+    }
+}
+
 function Add-DesktopShortcut {
     $desktop = Get-DesktopDir
     if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)) { return }
-    Add-Shortcut -Desktop $desktop -Name 'Negative' -Target $script:Folders['negative'] -Key 'shortcut_negative'
+    Remove-ShortcutUnderAnotherName -Key 'shortcut_negative' -Link (Join-Path -Path $desktop -ChildPath 'Negative Farbe.lnk')
+    Add-Shortcut -Desktop $desktop -Name 'Negative Farbe' -Target $script:Folders['negative'] -Key 'shortcut_negative'
+    Add-Shortcut -Desktop $desktop -Name 'Negative SW' -Target $script:Folders['negative_bw'] -Key 'shortcut_negative_bw'
     Add-Shortcut -Desktop $desktop -Name 'Fotos' -Target $script:Folders['photos'] -Key 'shortcut_photos'
 }
 
@@ -597,7 +620,7 @@ function Add-DesktopShortcut {
 
 $script:LauncherVbs = @'
 ' "Negative entwickeln" - created by the rffilmlab installer.
-' Processes the Negative folder once and shows the result.
+' Processes the input folders once and shows the result.
 Option Explicit
 Const Title = "Negative entwickeln"
 Dim shell, fso, env, exe, outFile, errFile, q, command, output, entry, summary, detail
@@ -679,7 +702,7 @@ Else
     photos = "Fotos"
     If processed = 1 Then photos = "Foto"
     If failed > 0 Then
-        text = processed & " " & photos & " fertig, " & failed & " Fehler " & ChrW(8211) & " Details in Negative/_Fehler."
+        text = processed & " " & photos & " fertig, " & failed & " Fehler " & ChrW(8211) & " Details im Unterordner " & ChrW(8222) & "_Fehler" & ChrW(8220) & " des Eingangsordners."
     ElseIf processed > 0 Then
         text = processed & " " & photos & " fertig."
     Else
@@ -740,7 +763,7 @@ function Add-Launcher {
         $shortcut.TargetPath = $wscript
         $shortcut.Arguments = "`"$vbs`""
         $shortcut.WorkingDirectory = $script:DataDir
-        $shortcut.Description = "Negative im Ordner $($script:lq)Negative$($script:rq) jetzt umwandeln"
+        $shortcut.Description = 'Negative in den Eingangsordnern jetzt umwandeln'
         $shortcut.Save()
     }
     catch {
@@ -802,10 +825,11 @@ function Show-Summary {
         Write-Info 'Fertig!'
     }
     if ($script:Folders['negative']) {
-        Write-Info "  Negative (hier Scans hineinlegen): $($script:Folders['negative'])"
-        Write-Info "  Fotos (hier erscheinen die Bilder): $($script:Folders['photos'])"
-        Write-Info "  Archiv (fertige Scans):            $($script:Folders['archive'])"
-        Write-Info "  Einstellungen:                     $($script:Folders['config'])"
+        Write-Info "  Farbnegative (Scans hier hineinlegen):         $($script:Folders['negative'])"
+        Write-Info "  Schwarzwei$($script:sz)-Negative (Scans hier hineinlegen): $($script:Folders['negative_bw'])"
+        Write-Info "  Fotos (hier erscheinen die Bilder):            $($script:Folders['photos'])"
+        Write-Info "  Archiv (fertige Scans):                        $($script:Folders['archive'])"
+        Write-Info "  Einstellungen:                                 $($script:Folders['config'])"
     }
     $launcher = "Programm $($script:lq)$($script:LauncherName)$($script:rq)"
     if ($script:LauncherPlace) { $launcher += " (im $($script:LauncherPlace))" }
@@ -816,13 +840,16 @@ function Show-Summary {
         Write-Info "Ohne Hintergrunddienst: Die Umwandlung startet nur $($script:ue)ber das $launcher."
     }
     else {
-        Write-Info "Dateien im Ordner $($script:lq)Negative$($script:rq) werden automatisch umgewandelt."
+        $colour = Split-Path -Path $script:Folders['negative'] -Leaf
+        $bw = Split-Path -Path $script:Folders['negative_bw'] -Leaf
+        Write-Info "Dateien in den Ordnern $($script:lq)$colour$($script:rq) und $($script:lq)$bw$($script:rq) werden automatisch umgewandelt."
+        Write-Info "Der Ordner legt fest, wie entwickelt wird: Farbfilm oder Schwarzwei$($script:sz)film."
         if ($script:LauncherPlace) { Write-Info "Sofort umwandeln: $launcher." }
     }
-    Write-Info 'Aktualisieren: powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1 | iex"'
+    Write-Info 'Aktualisieren: powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1 -OutFile install.ps1; .\install.ps1"'
     Write-Info '               (die Schalter in den Einstellungen bleiben dabei, wie sie sind)'
     Write-Info "Wird $($script:lq)rffilmlab$($script:rq) in PowerShell nicht gefunden: ein neues Fenster $($script:oe)ffnen."
-    Write-Info 'Entfernen:     powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1))) -Uninstall"'
+    Write-Info 'Entfernen:     powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.ps1 -OutFile install.ps1; .\install.ps1 -Uninstall"'
 }
 
 function Install-Everything {
@@ -944,7 +971,7 @@ function Uninstall-Everything {
     else {
         Write-Hint 'uv nicht gefunden - das Programm ist wohl schon entfernt.'
     }
-    foreach ($key in @('shortcut_negative', 'shortcut_photos')) {
+    foreach ($key in @('shortcut_negative', 'shortcut_negative_bw', 'shortcut_photos')) {
         $link = Read-State -Key $key
         $target = Read-State -Key "$($key)_target"
         if ($link -and $target -and $link.EndsWith('.lnk') -and (Test-Path -LiteralPath $link)) {

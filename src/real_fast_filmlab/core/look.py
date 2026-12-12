@@ -28,7 +28,7 @@ BW_STRENGTH = 0.5
 
 # Base look of every picture (config: contrast, saturation).
 BASE_CONTRAST = 0.30
-BASE_SATURATION = 1.15
+BASE_SATURATION = 1.0  # none: a colourful film needs no more, a pale one is topped up
 MAX_TOTAL_CONTRAST = 0.8  # base + top-up never exceeds this
 MAX_TOTAL_SATURATION = 1.6
 
