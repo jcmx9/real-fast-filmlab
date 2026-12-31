@@ -14,10 +14,10 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_core import ErrorDetails
+from pydantic_core import ErrorDetails, PydanticCustomError
 
 from real_fast_filmlab import paths
-from real_fast_filmlab.core.analyzer import AnalyzerSettings
+from real_fast_filmlab.core.analyzer import AnalyzerSettings, Film
 from real_fast_filmlab.core.geometry import Rotation
 from real_fast_filmlab.core.look import MAX_TOTAL_CONTRAST, MAX_TOTAL_SATURATION
 from real_fast_filmlab.core.rolls import RollSettings
@@ -26,8 +26,15 @@ from real_fast_filmlab.exceptions import ConfigError
 log = logging.getLogger(__name__)
 
 DIR_FIELDS = ("negative_dir", "archive_dir", "photos_dir")
+# the second input folder (black-and-white negatives); optional
+BW_DIR_FIELD = "negative_bw_dir"
+FOLDER_FIELDS = (*DIR_FIELDS, BW_DIR_FIELD)
 HOLDER_MIN_FLOOR = 0.3  # lower bound of holder_min, also for the derived default
-IGNORED_KEYS = ("verbosity",)  # accepted in the file without effect (-Q/-v/-vv)
+IGNORED_KEYS = (
+    "verbosity",
+    "jpeg_sharpen",
+    "flatfield",
+)  # accepted in the file without effect
 _ANALYZER = AnalyzerSettings()
 _ROLLS = RollSettings()
 
@@ -50,25 +57,32 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     negative_dir: Path | None = None
+    negative_bw_dir: Path | None = None
     archive_dir: Path | None = None
     photos_dir: Path | None = None
     dng: bool = True
     tiff: bool = True
+    jpeg: bool = True
     contact_sheet: bool = True
     service: bool = True
     update_check: bool = True
     dng_finder_preview: bool = False
     rotate: Rotation = 0
     mirror: bool = False
+    perspective: bool = False
     exiftool_path: Path | None = None
     notify: bool = True
+    slide_reject: bool = True
     parallel_jobs: int = Field(default=0, ge=0)
     settle_seconds: float = Field(default=5.0, gt=0)
     jpeg_quality: int = Field(default=95, ge=1, le=100)
-    jpeg_sharpen: bool = False
+    exposure_compensation: float = Field(default=1.0, ge=0, le=1)
+    dng_exposure_compensation: bool = True
+    grain_reduction: float = Field(default=0.0, ge=0, le=1)
+    sharpening: float = Field(default=0.0, ge=0, le=1)
     contrast: float = Field(default=_ROLLS.contrast, ge=0, le=MAX_TOTAL_CONTRAST)
     saturation: float = Field(default=_ROLLS.saturation, ge=1, le=MAX_TOTAL_SATURATION)
-    flatfield: Path | None = None
+    crop_inset: float = Field(default=_ANALYZER.crop_inset, ge=0, le=0.1)
     measure_inset: float = Field(default=_ANALYZER.measure_inset, ge=0, le=0.25)
     gamma_color: float = Field(default=_ANALYZER.gamma_color, gt=0)
     gamma_bw: float = Field(default=_ANALYZER.gamma_bw, gt=0)
@@ -85,6 +99,8 @@ class Config(BaseModel):
     min_skew_deg: float = Field(default=_ANALYZER.min_skew_deg, ge=0, le=45)
     max_skew_deg: float = Field(default=_ANALYZER.max_skew_deg, ge=0, le=45)
     bw_threshold: float = Field(default=_ANALYZER.bw_threshold, gt=0)
+    slide_range: float = Field(default=_ANALYZER.slide_range, ge=0, le=5)
+    slide_mask: float = Field(default=_ANALYZER.slide_mask, ge=0, le=2)
     hue_tol: float = Field(default=_ROLLS.hue_tol, gt=0)
     highkey_delta: float = Field(default=_ROLLS.highkey_delta, ge=0)
     uniform_ratio: float = Field(default=_ROLLS.uniform_ratio, ge=1)
@@ -93,8 +109,9 @@ class Config(BaseModel):
         default=_ROLLS.crossover_roll_limit, ge=0, le=0.5
     )
     white_limit: float = Field(default=_ROLLS.white_limit, ge=0, le=0.5)
+    white_check: float = Field(default=_ROLLS.white_check, ge=0, le=1)
 
-    @field_validator(*DIR_FIELDS, "exiftool_path", "flatfield", mode="before")
+    @field_validator(*FOLDER_FIELDS, "exiftool_path", mode="before")
     @classmethod
     def _expand_user(cls, value: object) -> object:
         if isinstance(value, str):
@@ -102,6 +119,15 @@ class Config(BaseModel):
         if isinstance(value, Path):
             return value.expanduser()
         return value
+
+    @model_validator(mode="after")
+    def _require_output(self) -> "Config":
+        if not (self.dng or self.tiff or self.jpeg):
+            raise PydanticCustomError(
+                "no_output",
+                "Mindestens ein Ausgabeformat (dng, tiff oder jpeg) muss aktiv sein.",
+            )
+        return self
 
     @model_validator(mode="after")
     def _derive_holder_min(self) -> "Config":
@@ -136,25 +162,58 @@ class Config(BaseModel):
             raise ConfigError(format_errors(exc)) from exc
 
     def require_dirs(self) -> tuple[Path, Path, Path]:
-        """Resolved (negative, archive, photos); all set and pairwise different."""
+        """Resolved (negative, archive, photos); all set and pairwise different.
+
+        `negative` is the input folder of the colour negatives. The folder of
+        the black-and-white negatives (`negative_bw_dir`, see `inputs`) may
+        be missing; if set, it differs from the other three as well.
+        """
         missing = [name for name in DIR_FIELDS if getattr(self, name) is None]
         if missing:
             raise ConfigError("Ordner nicht eingestellt: " + ", ".join(missing))
         negative, archive, photos = (
             Path(getattr(self, n)).resolve() for n in DIR_FIELDS
         )
-        folders = (negative, archive, photos)
+        folders = [negative, archive, photos]
+        if self.negative_bw_dir is not None:
+            folders.append(Path(self.negative_bw_dir).resolve())
         if any(
-            _same_folder(a, b) for i, a in enumerate(folders) for b in folders[i + 1 :]
+            same_folder(a, b) for i, a in enumerate(folders) for b in folders[i + 1 :]
         ):
             raise ConfigError(
-                "negative_dir, archive_dir und photos_dir müssen drei "
-                "verschiedene Ordner sein"
+                "negative_dir, negative_bw_dir, archive_dir und photos_dir "
+                "müssen verschiedene Ordner sein"
             )
         return negative, archive, photos
 
-    def analyzer_settings(self) -> AnalyzerSettings:
+    def inputs(self) -> tuple[tuple[Film, Path], ...]:
+        """The input folders and the film each one stands for.
+
+        The folder says what the scans in it are: `negative_dir` holds colour
+        negatives, `negative_bw_dir` (if set) black-and-white negatives.
+        Nothing is guessed from the pictures.
+        """
+        negative, _archive, _photos = self.require_dirs()
+        if self.negative_bw_dir is None:
+            return (("color", negative),)
+        return (("color", negative), ("bw", Path(self.negative_bw_dir).resolve()))
+
+    def folders(self) -> tuple[Path, ...]:
+        """Every folder in use: the input folders, then archive and photos."""
+        _negative, archive, photos = self.require_dirs()
+        return (*(folder for _film, folder in self.inputs()), archive, photos)
+
+    def input_dir(self, film: Film) -> Path:
+        """The input folder of `film`; ConfigError if it is not set."""
+        for kind, folder in self.inputs():
+            if kind == film:
+                return folder
+        raise ConfigError(f"Ordner nicht eingestellt: {BW_DIR_FIELD}")
+
+    def analyzer_settings(self, film: Film = "color") -> AnalyzerSettings:
         return AnalyzerSettings(
+            film=film,
+            perspective=self.perspective,
             holder_delta=self.holder_delta,
             holder_min=self.effective_holder_min,
             gap_delta=self.gap_delta,
@@ -166,8 +225,11 @@ class Config(BaseModel):
             white_percentile=self.white_percentile,
             edge_white=self.edge_white,
             bw_threshold=self.bw_threshold,
+            slide_range=self.slide_range,
+            slide_mask=self.slide_mask,
             min_skew_deg=self.min_skew_deg,
             max_skew_deg=self.max_skew_deg,
+            crop_inset=self.crop_inset,
             measure_inset=self.measure_inset,
             gamma_color=self.gamma_color,
             gamma_bw=self.gamma_bw,
@@ -181,12 +243,13 @@ class Config(BaseModel):
             crossover_limit=self.crossover_limit,
             crossover_roll_limit=self.crossover_roll_limit,
             white_limit=self.white_limit,
+            white_check=self.white_check,
             contrast=self.contrast,
             saturation=self.saturation,
         )
 
 
-def _same_folder(a: Path, b: Path) -> bool:
+def same_folder(a: Path, b: Path) -> bool:
     """True if both paths name one folder, however they are written.
 
     Two spellings of a name on a file system that ignores case, or a link
@@ -200,7 +263,7 @@ def _same_folder(a: Path, b: Path) -> bool:
         return False
 
 
-PATH_FIELDS = (*DIR_FIELDS, "exiftool_path", "flatfield")
+PATH_FIELDS = (*FOLDER_FIELDS, "exiftool_path")
 
 
 def _relative_paths(config: "Config") -> list[str]:
@@ -213,11 +276,14 @@ def _relative_paths(config: "Config") -> list[str]:
 
 
 def load_config(path: Path) -> Config:
-    """Load a TOML config; a missing file yields the defaults."""
+    """Load a TOML config; a missing file yields the defaults.
+
+    Some editors put a byte order mark in front of the text: it is no error.
+    """
     if not path.exists():
         return Config()
     try:
-        raw_data = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw_data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except tomllib.TOMLDecodeError as exc:
         log.info("Invalid TOML in %s: %s", path, exc)
         raise ConfigError(syntax_error(exc)) from exc
@@ -253,6 +319,8 @@ def format_errors(exc: ValidationError) -> str:
     """Pydantic errors as one plain German line: `Ungültige Einstellung: key: ...`."""
     return "Ungültige Einstellung: " + "; ".join(
         f"{'.'.join(str(part) for part in err['loc'])}: {_plain(err)}"
+        if err["loc"]
+        else err["msg"]
         for err in exc.errors()
     )
 
@@ -262,7 +330,8 @@ def _number(value: object) -> str:
 
 
 def _plain(err: ErrorDetails) -> str:
-    """German text for one pydantic error; unknown kinds keep pydantic's text."""
+    """German text for one pydantic error; an unknown kind is named with
+    pydantic's text in brackets."""
     kind = err["type"]
     ctx = err.get("ctx", {})
     if kind == "extra_forbidden":
@@ -275,7 +344,7 @@ def _plain(err: ErrorDetails) -> str:
     for prefix, text in _TYPES:
         if kind.startswith(prefix):
             return text
-    return err["msg"]
+    return f"ungültiger Wert ({err['msg']})"
 
 
 RELATIVE_PATH = "muss ein vollständiger Pfad sein (ab / oder ~, unter Windows ab C:\\)"

@@ -8,25 +8,29 @@ is asked to. Existing values are never changed otherwise.
 import json
 import re
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import chain, count
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
 from real_fast_filmlab.config import (
+    BW_DIR_FIELD,
+    DIR_FIELDS,
     IGNORED_KEYS,
     Config,
     format_errors,
     load_config,
+    same_folder,
     syntax_error,
 )
 from real_fast_filmlab.exceptions import ConfigError
 from real_fast_filmlab.fileio.atomic import atomic_write
 from real_fast_filmlab.system import automatic_workers
 
-SWITCHES = ("dng", "tiff", "contact_sheet", "service", "update_check")
+SWITCHES = ("dng", "tiff", "jpeg", "contact_sheet", "service", "update_check")
 
 HEADER = (
     "# real-fast-filmlab – Einstellungen\n"  # noqa: RUF001  # German typographic dash is intended
@@ -53,36 +57,44 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
     (
         "Ordner",
         (
-            Key("negative_dir", "Eingang: hier RAW-Dateien hineinlegen"),
+            Key("negative_dir", "Eingang Farbnegative: hier RAW-Dateien hineinlegen"),
+            Key("negative_bw_dir", "Eingang Schwarzweiß-Negative"),
             Key("photos_dir", "fertige Bilder"),
             Key("archive_dir", "Originale nach der Verarbeitung"),
         ),
     ),
     (
-        "Ausgaben (JPEG wird immer geschrieben)",
+        "Ausgaben (mindestens ein Bildformat aktivieren)",
         (
             Key("dng", "DNG schreiben"),
             Key("tiff", "TIFF schreiben"),
+            Key("jpeg", "JPEG schreiben"),
             Key("contact_sheet", "nach jedem Lauf ein Kontaktabzug in „Fotos“"),
             Key(
                 "dng_finder_preview",
-                "true: größeres DNG, das Finder und Quick Look anzeigen",
+                "true für Finder und Quick Look, begrenzt auf 0 bis 1",
             ),
             Key("jpeg_quality", "JPEG-Qualität, 1 bis 100"),
-            Key("jpeg_sharpen", "true: JPEG leicht nachschärfen"),
+            Key("grain_reduction", "Kornreduzierung für TIFF und JPEG, 0 = aus bis 1"),
+            Key("sharpening", "Nachschärfung für TIFF und JPEG, 0 = aus bis 1"),
         ),
     ),
     (
         "Bildwirkung",
         (
-            Key("contrast", "Kontrast, 0 = keiner, üblich 0.2 bis 0.5"),
-            Key("saturation", "Farbsättigung, 1 = unverändert, üblich 1.1 bis 1.3"),
-            Key("flatfield", "leer = aus; RAW des leeren Halters gegen Randabfall"),
+            Key(
+                "exposure_compensation",
+                "Belichtung ausgleichen, 0 = aus bis 1 = moderat",
+            ),
+            Key("dng_exposure_compensation", "Belichtung auch im DNG ausgleichen"),
+            Key("contrast", "Grundkontrast, 0 = aus"),
+            Key("saturation", "Grundsättigung, 1 = unverändert"),
         ),
     ),
     (
         "Ausrichtung",
         (
+            Key("perspective", "Perspektive bei vier sicheren Bildkanten korrigieren"),
             Key("rotate", "0, 90, 180 oder 270 (im Uhrzeigersinn)"),
             Key("mirror", "true: von der Schichtseite fotografiert"),
         ),
@@ -93,6 +105,7 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
             Key("service", "Hintergrunddienst: neue Negative automatisch umwandeln"),
             Key("update_check", "höchstens einmal pro Woche nach neuer Version sehen"),
             Key("notify", "Mitteilung nach jedem Lauf"),
+            Key("slide_reject", "Dias nicht entwickeln; false: nur kennzeichnen"),
             Key("parallel_jobs", PARALLEL_JOBS_COMMENT),
             Key("settle_seconds", "Dienst: Sekunden ohne Änderung vor dem Start"),
             Key("exiftool_path", "leer = exiftool automatisch suchen"),
@@ -101,6 +114,7 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
     (
         "Experten-Schwellen (nur bei ungewöhnlichem Material ändern, siehe README)",
         (
+            Key("crop_inset", "Maximaler Beschnitt je Seite bei geschätzten Rändern"),
             Key("measure_inset", "Rand des Messfensters je Seite"),
             Key("holder_delta", "Filmmaske: Dichte über der Basis"),
             Key("holder_min", "Halter: Mindestdichte, höchstens holder_delta"),
@@ -114,7 +128,9 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
             Key("dmin_percentile", "Perzentil der Filmbasis (%)"),
             Key("white_percentile", "Perzentil des Weißpunkts (%)"),
             Key("edge_white", "Weißpunkt: Zugabe für helle Bildränder, 0 = aus"),
-            Key("bw_threshold", "Farbe/Schwarzweiß-Grenze"),
+            Key("bw_threshold", "Grenze der Hinweise „sieht farbig/schwarzweiß aus“"),
+            Key("slide_range", "Dia-Prüfung: Dichteumfang in Rot; 0 = aus"),
+            Key("slide_mask", "Dia-Prüfung: Zweifel nur ohne Orangemaske; 0 = nie"),
             Key("gamma_color", "Gradation Farbfilm"),
             Key("gamma_bw", "Gradation Schwarzweißfilm"),
             Key("hue_tol", "Rollen-Gruppierung: Farbton-Abstand"),
@@ -123,6 +139,7 @@ SECTIONS: tuple[tuple[str, tuple[Key, ...]], ...] = (
             Key("crossover_limit", "Farbübergangs-Korrektur je Bild, 0 = aus"),
             Key("crossover_roll_limit", "Farbübergangs-Korrektur der Rolle"),
             Key("white_limit", "Weißpunkt-Farbe: Abweichung von der Rolle, 0 = aus"),
+            Key("white_check", "Weißpunkt-Farbe: Prüfung am Bild, 0 = aus"),
         ),
     ),
 )
@@ -153,14 +170,39 @@ def key_line(key: Key, value: object) -> str:
     return f"{assignment.ljust(COMMENT_COLUMN - 1)} # {comment}\n"
 
 
+BW_FOLDER_NAME = "Negative SW"  # the black-and-white input, beside the colour one
+
+
+def bw_folder_beside(negative: Path) -> Path:
+    """Where the black-and-white input folder goes unless a place is named."""
+    return negative.expanduser().absolute().parent / BW_FOLDER_NAME
+
+
+def _unused(folder: Path, used: Sequence[Path]) -> Path:
+    """`folder`, or `folder 2`, `folder 3`, ... if it is one of `used`."""
+    taken = [path.resolve() for path in used]
+    names = chain([folder.name], (f"{folder.name} {n}" for n in count(2)))
+    return next(
+        candidate
+        for candidate in map(folder.with_name, names)
+        if not any(same_folder(candidate.resolve(), path) for path in taken)
+    )
+
+
 def default_values(folders: dict[str, Path]) -> dict[str, object]:
-    """Value of every key in a new file: the defaults plus the given folders."""
+    """Value of every key in a new file: the defaults plus the given folders.
+
+    Without a folder for the black-and-white negatives it lies beside the
+    colour one.
+    """
     defaults = Config()
     values: dict[str, object] = {k.name: getattr(defaults, k.name) for k in ALL_KEYS}
     # full paths: the background service has no folder of its own to count from
     values.update(
         {name: folder.expanduser().absolute() for name, folder in folders.items()}
     )
+    if values[BW_DIR_FIELD] is None:
+        values[BW_DIR_FIELD] = bw_folder_beside(folders["negative_dir"])
     return values
 
 
@@ -206,10 +248,13 @@ def init_file(
 ) -> InitResult:
     """Write the complete config file, or complete an existing one.
 
-    A new file gets every key (`folders` for the three folders, defaults for
-    the rest). An existing file must be valid; keys it lacks are appended with
+    A new file gets every key (`folders` for the folders, defaults for the
+    rest; the black-and-white input lies beside the colour one unless
+    `folders` names it). An existing file must be valid; keys it lacks are appended with
     the values the file produces now (defaults, or values derived from its
-    other keys), so appending never changes what the file means. Exception:
+    other keys), so appending never changes what the file means. The
+    black-and-white input never becomes a folder the file already uses for
+    something else: it gets a number behind its name then. Exception:
     a missing `service` is written as the current state (`service_installed`),
     so completing a file never brings back a service that was removed. Its
     values stay as they are. The switches in `switches_off` are set to false
@@ -230,7 +275,7 @@ def init_file(
         return InitResult(status="created", config=load_config(path))
     loaded = load_config(path)  # an invalid file is reported and never touched
     try:
-        original = path.read_text(encoding="utf-8")
+        original = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:  # pragma: no cover - load read it
         raise ConfigError("Die Konfigurationsdatei ist nicht lesbar.") from exc
     present = set(tomllib.loads(original))
@@ -238,6 +283,12 @@ def init_file(
     for name, folder in folders.items():
         if current[name] is None:
             current[name] = folder.expanduser().absolute()
+    if current[BW_DIR_FIELD] is None:
+        # beside the colour input the file names, wherever the user put it
+        current[BW_DIR_FIELD] = bw_folder_beside(Path(str(current["negative_dir"])))
+    if loaded.negative_bw_dir is None:
+        used = [Path(str(current[name])) for name in DIR_FIELDS]
+        current[BW_DIR_FIELD] = _unused(Path(str(current[BW_DIR_FIELD])), used)
     if "service" not in present and service_installed is not None:
         current["service"] = service_installed()
     if expert_reset:

@@ -1,6 +1,5 @@
 """Decode camera RAW files into linear, unbalanced camera RGB via LibRaw."""
 
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +9,7 @@ import rawpy
 
 from real_fast_filmlab.core.converter import FloatImage
 from real_fast_filmlab.exceptions import RawLoadError, UnsupportedRawError
+from real_fast_filmlab.fileio.camera_exif import NO_CAPTURE, CameraExif
 
 READ_CHUNK = 1024 * 1024
 RAW_EXTENSIONS = frozenset(
@@ -43,6 +43,7 @@ class RawImage:
     xyz_to_cam: npt.NDArray[np.float64]
     source: Path
     exposure: float | None = None
+    capture: CameraExif = NO_CAPTURE
 
     def take_rgb(self) -> FloatImage:
         """Hand the pixel buffer over (no copy); this object keeps an empty one.
@@ -92,21 +93,21 @@ def load(
                 adjust_maximum_thr=0.0,
             )
             matrix = np.array(raw.rgb_xyz_matrix[:3], dtype=np.float64)
-            exposure = _scan_exposure(getattr(raw, "other", None))
+            capture = CameraExif.from_libraw(raw)
     except (
         rawpy.LibRawUnsufficientMemoryError,  # type: ignore[attr-defined]  # rawpy ships no stubs
         rawpy.LibRawMemPoolOverflowError,  # type: ignore[attr-defined]  # rawpy ships no stubs
     ) as exc:
         # not the file's fault: the machine ran out of memory
-        raise MemoryError(f"cannot read {path.name}: {exc}") from exc
+        raise MemoryError(f"cannot read {path.name}: {_text(exc)}") from exc
     except rawpy.LibRawIOError as exc:  # type: ignore[attr-defined]  # rawpy ships no stubs
         # LibRaw reports every read problem the same way, without errno: a
         # plain read tells an unreadable file (permission, I/O error, drive
         # gone) from a truncated or corrupt one
         cause = _read_failure(path) or exc
-        raise RawLoadError(f"cannot read {path.name}: {cause}") from cause
+        raise RawLoadError(f"cannot read {path.name}: {_text(cause)}") from cause
     except (rawpy.LibRawError, OSError, ValueError) as exc:  # type: ignore[attr-defined]  # rawpy ships no stubs
-        raise RawLoadError(f"cannot read {path.name}: {exc}") from exc
+        raise RawLoadError(f"cannot read {path.name}: {_text(exc)}") from exc
     if rgb16.ndim != 3 or rgb16.shape[2] != 3:
         # a monochrome sensor (no colour filters): one channel, no colour
         # to take the film base from
@@ -121,7 +122,13 @@ def load(
     rgb *= (np.float32(1.0 / 65535.0) / np.asarray(gains, np.float32)).astype(
         np.float32
     )
-    return RawImage(rgb=rgb, xyz_to_cam=matrix, source=path, exposure=exposure)
+    return RawImage(
+        rgb=rgb,
+        xyz_to_cam=matrix,
+        source=path,
+        exposure=capture.exposure,
+        capture=capture,
+    )
 
 
 MAX_BALANCE_GAIN = 16.0  # a channel is raised by at most four stops
@@ -150,26 +157,11 @@ def _balance_gains(
     return (float(gains[0]), float(gains[1]), float(gains[2]))
 
 
-def _scan_exposure(other: object) -> float | None:
-    """log10(shutter x ISO / aperture^2) from the RAW's shooting data.
-
-    None without a shutter time or ISO value. A missing aperture (manual
-    lens) counts as 1: such a lens is not changed between the frames of a
-    roll without the camera knowing either.
-    """
-
-    def positive(name: str) -> float | None:
-        try:
-            value = float(getattr(other, name))
-        except (AttributeError, TypeError, ValueError):
-            return None
-        return value if math.isfinite(value) and value > 0.0 else None
-
-    shutter, iso = positive("shutter_speed"), positive("iso_speed")
-    if shutter is None or iso is None:
-        return None
-    aperture = positive("aperture") or 1.0
-    return math.log10(shutter * iso / (aperture * aperture))
+def _text(exc: BaseException) -> str:
+    """Message of `exc`; LibRaw's come as bytes and would show as b'...'."""
+    if len(exc.args) == 1 and isinstance(exc.args[0], bytes):
+        return exc.args[0].decode("utf-8", "replace")
+    return str(exc)
 
 
 def _read_failure(path: Path) -> OSError | None:

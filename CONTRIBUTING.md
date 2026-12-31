@@ -37,9 +37,9 @@ The test suite is maintained separately and is not published; the maintainer run
 CI runs lint on Windows (all supported Python versions) and an installer test (a smoke test in the published tree), but no end-to-end watch-folder run. Before merging changes to `watcher.py`:
 
 1. On a Windows machine, clone the repository, run `uv sync` and set `$env:RFFILMLAB_HOME = ".devhome"` (isolated app folder; never `uv tool install` over a real installation).
-2. Write `.devhome\config\config.toml` with `negative_dir`, `archive_dir` and `photos_dir`.
+2. Write `.devhome\config\config.toml` with `negative_dir`, `negative_bw_dir`, `archive_dir` and `photos_dir`.
 3. Run: `uv run rffilmlab watch`
-4. Drag a RAW into the Negative folder; verify that DNG, TIFF and JPEG appear in the photos folder and the RAW is moved to the archive.
+4. Drag a RAW into each of the two input folders; verify that DNG, TIFF and JPEG appear in the photos folder and the RAWs are moved to the archive.
 5. Press Ctrl-C; verify clean shutdown.
 
 ## PR Checklist

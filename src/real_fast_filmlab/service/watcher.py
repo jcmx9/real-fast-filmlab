@@ -1,10 +1,11 @@
-"""Watch the Negative folder and run a batch once copying has settled."""
+"""Watch the input folders and run a batch once copying has settled."""
 
 import logging
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
@@ -12,12 +13,15 @@ from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 
 from real_fast_filmlab.config import Config
+from real_fast_filmlab.core.analyzer import Film
 from real_fast_filmlab.exceptions import FolderError
 from real_fast_filmlab.service.batch import (
     BatchResult,
     ensure_folder,
     folder_error,
-    list_inputs,
+    is_input,
+    list_arrivals,
+    recover_claims,
     run_batch,
     technical_reason,
 )
@@ -68,7 +72,7 @@ def _make_snapshot(
     def snapshot() -> Snapshot:
         nonlocal warned
         try:
-            files = list_inputs(negative)
+            files = list_arrivals(negative)
         except OSError as exc:
             if not warned:
                 message = str(folder_error(negative, exc))
@@ -85,7 +89,7 @@ def _make_snapshot(
 
 def _state(path: Path) -> FileState | None:
     try:
-        stat = path.stat()
+        stat = path.lstat()  # a link replaced by its file has changed
     except OSError:
         return None
     return path, stat.st_size, stat.st_mtime_ns
@@ -102,8 +106,11 @@ class _StuckFiles:
 
         A full disk or a vanished folder/drive stopped it: those files are
         retried at the next batch (after a full disk: once the pause is over).
+        So is a new scan that took the name of one in work.
         """
-        retry = set(result.kept) if result.stopped else set()
+        retry = set(result.replaced)
+        if result.stopped:
+            retry.update(result.kept)
         for path, _reason in result.failed:
             if path in retry:
                 continue
@@ -195,27 +202,51 @@ class _DiskFullPause:
         return free is not None and free >= self._free + DISK_FULL_RESUME_BYTES
 
 
+@dataclass
+class _Source:
+    """One input folder: what its scans are and what the watch knows of it."""
+
+    film: Film
+    folder: Path
+    snapshot: Callable[[], Snapshot]
+    reported: _Reported
+    stuck: _StuckFiles = field(default_factory=_StuckFiles)
+    claims_retry: float = float("-inf")  # `clock` time of the next attempt
+
+
 def _start_observer(
-    negative: Path,
+    sources: Sequence[_Source],
     wake: threading.Event,
     stop: threading.Event,
     backoff: float,
-    reported: _Reported,
 ) -> BaseObserver | None:
-    """Start watching `negative`; retry with backoff (folder missing, unmounted)."""
+    """Start watching every input; retry with backoff (folder missing, unmounted)."""
     while not stop.is_set():
         observer = Observer()
-        try:
-            ensure_folder(negative)
-            observer.schedule(_WakeHandler(wake), str(negative), recursive=False)
-            observer.start()
-        except FolderError as exc:
-            reported.problem(str(exc), backoff)
-        except OSError as exc:
-            reported.problem(str(folder_error(negative, exc)), backoff)
-        else:
-            reported.clear()
-            return observer
+        ready = True
+        for source in sources:
+            try:
+                ensure_folder(source.folder)
+                observer.schedule(
+                    _WakeHandler(wake), str(source.folder), recursive=False
+                )
+            except FolderError as exc:
+                source.reported.problem(str(exc), backoff)
+                ready = False
+            except OSError as exc:
+                message = str(folder_error(source.folder, exc))
+                source.reported.problem(message, backoff)
+                ready = False
+            else:
+                source.reported.clear()
+        if ready:
+            try:
+                observer.start()
+            except OSError as exc:
+                first = sources[0]
+                first.reported.problem(str(folder_error(first.folder, exc)), backoff)
+            else:
+                return observer
         stop.wait(backoff)
     return None
 
@@ -248,7 +279,8 @@ def watch(
     after each batch that was not skipped as busy. `current_config` gives
     the config for each batch and each wait (re-read by the caller): its
     switches and `settle_seconds` apply from the next wait or batch on; the
-    folders watched stay those of `cfg`. `stop_requested` is asked about
+    folders watched stay those of `cfg` (every input folder, see
+    Config.inputs: each has its own batches). `stop_requested` is asked about
     once a second between batches: True ends the watch. A batch running when
     `stop` is set finishes the files in work and starts no further one.
 
@@ -257,20 +289,75 @@ def watch(
     then (`disk_free`) or
     DISK_FULL_PAUSE seconds have passed (`clock`).
     """
-    negative, _, _ = cfg.require_dirs()
     stop = stop or threading.Event()
     wake = threading.Event()
     wake.set()  # process files that are already waiting
     backoff = _backoff(cfg.settle_seconds)
-    reported = _Reported(on_problem)
-    observer = _start_observer(negative, wake, stop, backoff, reported)
+    sources = [
+        _Source(film, folder, _make_snapshot(folder, on_problem), _Reported(on_problem))
+        for film, folder in cfg.inputs()
+    ]
+    observer = _start_observer(sources, wake, stop, backoff)
     if observer is None:
         return
-    log.info("Watching %s", negative)
-    snapshot = _make_snapshot(negative, on_problem)
-    stuck = _StuckFiles()
+    for source in sources:
+        log.info("Watching %s", source.folder)
     last_scan = time.monotonic()
     pause: _DiskFullPause | None = None
+
+    def process(source: _Source) -> _DiskFullPause | None:
+        """One batch of `source` if files wait there; the pause it calls for."""
+        settle = (cfg if current_config is None else current_config()).settle_seconds
+        backoff = _backoff(settle)
+        reported = source.reported
+        try:
+            # a claimed file is hidden: without this nothing would ever wait.
+            # After a failed attempt not at every event: it may cause its own
+            if clock() >= source.claims_retry and not recover_claims(source.folder):
+                source.claims_retry = clock() + backoff
+            if not source.snapshot():
+                return None  # nothing there: no need to wait for it to settle
+            settled = wait_until_stable(source.snapshot, settle, stop=stop)
+            files = source.stuck.filter([path for path in settled if is_input(path)])
+            if not files:
+                return None
+            if before_batch is not None:
+                before_batch()
+            batch_cfg = cfg if current_config is None else current_config()
+            result = run_batch(batch_cfg, files, stop=stop, film=source.film)
+            if result.busy:
+                log.info("Folder busy (another run); retrying in %.0f s", backoff)
+                stop.wait(backoff)
+                wake.set()
+                return None
+            if after_batch is not None:
+                after_batch()
+            source.stuck.remember(result)
+            full: _DiskFullPause | None = None
+            if result.stopped and result.disk_full:
+                full = _DiskFullPause(batch_cfg.require_dirs()[2], clock, disk_free)
+                log.info(
+                    "Disk full: no new batch for up to %.0f s or until space is freed",
+                    DISK_FULL_PAUSE,
+                )
+            if result.problem is None:
+                reported.clear()
+            elif not result.succeeded and not reported.is_new(result.problem):
+                log.debug("Same problem again: %s", result.problem)
+                return full
+            if on_batch is not None:
+                on_batch(result)
+            return full
+        except FolderError as exc:
+            reported.problem(str(exc), backoff)
+            stop.wait(backoff)
+            wake.set()
+        except Exception as exc:
+            reported.unexpected(exc, backoff)
+            stop.wait(backoff)
+            wake.set()
+        return None
+
     try:
         while not stop.is_set():
             woken = wake.wait(timeout=1.0)
@@ -288,50 +375,12 @@ def watch(
                 continue
             wake.clear()
             last_scan = time.monotonic()
-            settle = (
-                cfg if current_config is None else current_config()
-            ).settle_seconds
-            backoff = _backoff(settle)
-            try:
-                files = stuck.filter(wait_until_stable(snapshot, settle, stop=stop))
-                if not files:
-                    continue
-                if before_batch is not None:
-                    before_batch()
-                batch_cfg = cfg if current_config is None else current_config()
-                result = run_batch(batch_cfg, files, stop=stop)
-                if result.busy:
-                    log.info("Folder busy (another run); retrying in %.0f s", backoff)
-                    stop.wait(backoff)
-                    wake.set()
-                    continue
-                if after_batch is not None:
-                    after_batch()
-                stuck.remember(result)
-                if result.stopped and result.disk_full:
-                    pause = _DiskFullPause(
-                        batch_cfg.require_dirs()[2], clock, disk_free
-                    )
-                    log.info(
-                        "Disk full: no new batch for up to %.0f s or until "
-                        "space is freed",
-                        DISK_FULL_PAUSE,
-                    )
-                if result.problem is None:
-                    reported.clear()
-                elif not result.succeeded and not reported.is_new(result.problem):
-                    log.debug("Same problem again: %s", result.problem)
-                    continue
-                if on_batch is not None:
-                    on_batch(result)
-            except FolderError as exc:
-                reported.problem(str(exc), backoff)
-                stop.wait(backoff)
-                wake.set()
-            except Exception as exc:
-                reported.unexpected(exc, backoff)
-                stop.wait(backoff)
-                wake.set()
+            for source in sources:
+                if stop.is_set():
+                    break
+                pause = process(source)
+                if pause is not None:
+                    break  # the other inputs wait as well
     finally:
         observer.stop()
         observer.join()

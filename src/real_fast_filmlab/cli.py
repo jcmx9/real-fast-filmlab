@@ -14,8 +14,14 @@ from typing import Annotated, Any, NoReturn
 import typer
 
 from real_fast_filmlab import __version__, config_file
+from real_fast_filmlab.cli_text import (
+    GermanCommand,
+    GermanConsole,
+    GermanGroup,
+    install,
+)
 from real_fast_filmlab.config import (
-    DIR_FIELDS,
+    FOLDER_FIELDS,
     Config,
     default_config_path,
     default_log_dir,
@@ -29,6 +35,9 @@ from real_fast_filmlab.service import daemon, update
 from real_fast_filmlab.service.batch import (
     BUSY_MESSAGE,
     BatchResult,
+    finish_contact_sheet,
+    merge_results,
+    plain_reason,
     problem_message,
     run_batch,
 )
@@ -51,36 +60,51 @@ CONFIG_RETRY_SECONDS = 10.0  # background watcher: wait for a corrected config
 # a watcher that was asked to end may still hold the lock for a moment
 WATCHER_LOCK_ATTEMPTS = 10
 WATCHER_LOCK_WAIT_SECONDS = 0.5
+# what an error line starts with: for the user, and for the launchers and
+# installers, which read the output of --summary and look for this marker
+ERROR_PREFIX = "Fehler: "
+ERROR_MARKER = "Error: "
 FOLDERS_CHANGED_MESSAGE = (
     "Die geänderten Ordner gelten erst nach einem Neustart des Dienstes – "  # noqa: RUF001  # German typographic dash is intended
     "bis dahin arbeitet er mit den bisherigen Ordnern weiter."
 )
 
+install()
 app = typer.Typer(
     name="rffilmlab",
     help=(
         f"RAW-Scans von Filmnegativen in DNG, TIFF und JPEG umwandeln (v{__version__})"
     ),
     add_completion=False,
+    cls=GermanGroup,
 )
-service_app = typer.Typer(help="Den Hintergrunddienst verwalten.", no_args_is_help=True)
+service_app = typer.Typer(
+    help="Den Hintergrunddienst verwalten.", no_args_is_help=True, cls=GermanGroup
+)
 app.add_typer(service_app, name="service")
 config_app = typer.Typer(
-    help="Die Konfigurationsdatei verwalten.", no_args_is_help=True
+    help="Die Konfigurationsdatei verwalten.", no_args_is_help=True, cls=GermanGroup
 )
 app.add_typer(config_app, name="config")
 
 
 @dataclass
 class State:
+    """`for_launcher`: the output is read by a launcher or installer
+    (--summary), which looks for the line that starts with ERROR_MARKER."""
+
     config_path: Path
     verbosity: int
+    for_launcher: bool = False
 
 
 def setup_logging(
     verbosity: int, log_dir: Path, file_name: str = RUN_LOG_FILE_NAME
 ) -> None:
     """File log always; console according to verbosity (0 = none).
+
+    The file is written in English, the console shows the same messages in
+    German (cli_text.LOG_TEXTS).
 
     The watcher and single runs write separate files, so two processes never
     rotate the same file.
@@ -110,7 +134,7 @@ def setup_logging(
         console.setLevel(logging.DEBUG if verbosity >= 3 else logging.INFO)
         if verbosity < 2:  # the per-file crop reason starts at -v (the log has it)
             console.addFilter(lambda record: not hasattr(record, CROP_DETAIL))
-        console.setFormatter(logging.Formatter("%(message)s"))
+        console.setFormatter(GermanConsole("%(message)s"))
         root.addHandler(console)
 
 
@@ -157,11 +181,16 @@ def main(
         _run(state, {})
 
 
-@app.command(help="Alles im Eingangsordner einmal verarbeiten.")
+@app.command(cls=GermanCommand, help="Alles in den Eingangsordnern einmal verarbeiten.")
 def run(
     ctx: typer.Context,
     negative: Annotated[
-        Path | None, typer.Option("--negative", help="Eingangsordner.")
+        Path | None,
+        typer.Option("--negative", help="Eingangsordner der Farbnegative."),
+    ] = None,
+    negative_bw: Annotated[
+        Path | None,
+        typer.Option("--negative-bw", help="Eingangsordner der Schwarzweiß-Negative."),
     ] = None,
     archive: Annotated[
         Path | None, typer.Option("--archive", help="Archivordner.")
@@ -171,6 +200,12 @@ def run(
     ] = None,
     dng: Annotated[
         bool | None, typer.Option("--dng/--no-dng", help="DNG-Dateien schreiben.")
+    ] = None,
+    tiff: Annotated[
+        bool | None, typer.Option("--tiff/--no-tiff", help="TIFF-Dateien schreiben.")
+    ] = None,
+    jpeg: Annotated[
+        bool | None, typer.Option("--jpeg/--no-jpeg", help="JPEG-Dateien schreiben.")
     ] = None,
     dng_finder_preview: Annotated[
         bool | None,
@@ -192,22 +227,28 @@ def run(
         ),
     ] = False,
 ) -> None:
-    """Process everything in the Negative folder once."""
+    """Process everything in the input folders once."""
     overrides = {
         "negative_dir": negative,
+        "negative_bw_dir": negative_bw,
         "archive_dir": archive,
         "photos_dir": photos,
         "dng": dng,
+        "tiff": tiff,
+        "jpeg": jpeg,
         "dng_finder_preview": dng_finder_preview,
     }
-    _run(ctx.obj, overrides, summary=summary)
+    state: State = ctx.obj
+    state.for_launcher = summary
+    _run(state, overrides, summary=summary)
 
 
 @app.command(
+    cls=GermanCommand,
     help=(
         "Weiterlaufen und neue Dateien verarbeiten, sobald sie eintreffen. "
         "Pro Benutzer läuft nur eine Überwachung; eine zweite endet sofort."
-    )
+    ),
 )
 def watch(ctx: typer.Context) -> None:
     """Keep running and process new files as they arrive.
@@ -260,14 +301,14 @@ def _watch(state: State, cfg: Config, stop: threading.Event) -> None:
                 on_problem(message)
             return
         config_problem = None
-        changed = fresh.require_dirs() != cfg.require_dirs()
+        changed = fresh.folders() != cfg.folders()
         if changed and not folders_changed:
             log.warning("Changed folders take effect when the service restarts")
             on_problem(FOLDERS_CHANGED_MESSAGE)
         folders_changed = changed
         if changed:
             fresh = fresh.model_copy(
-                update={name: getattr(cfg, name) for name in DIR_FIELDS}
+                update={name: getattr(cfg, name) for name in FOLDER_FIELDS}
             )
         active = fresh
 
@@ -381,21 +422,27 @@ def _await_config(state: State, stop: threading.Event) -> Config | None:
 
 
 @service_app.command(
-    "install", help="Die automatische Verarbeitung bei jeder Anmeldung starten."
+    "install",
+    cls=GermanCommand,
+    help="Die automatische Verarbeitung bei jeder Anmeldung starten.",
 )
 def service_install() -> None:
     """Start the watch folder automatically at login."""
     _service(lambda: daemon.install(log_dir=default_log_dir()))
 
 
-@service_app.command("uninstall", help="Den Hintergrunddienst entfernen.")
+@service_app.command(
+    "uninstall", cls=GermanCommand, help="Den Hintergrunddienst entfernen."
+)
 def service_uninstall() -> None:
     """Remove the background service."""
     _service(daemon.uninstall)
 
 
 @service_app.command(
-    "status", help="Zeigen, ob der Hintergrunddienst eingerichtet ist und läuft."
+    "status",
+    cls=GermanCommand,
+    help="Zeigen, ob der Hintergrunddienst eingerichtet ist und läuft.",
 )
 def service_status(
     ctx: typer.Context,
@@ -414,9 +461,12 @@ def service_status(
     """Show whether the background service is installed and running."""
     exiftool = _exiftool(ctx.obj)
     if summary:
-        _service(lambda: f"service={daemon.state()}\nexiftool={exiftool or ''}")
+        _service(
+            lambda: f"service={daemon.state()}\nexiftool={exiftool or ''}",
+            for_launcher=True,
+        )
         return
-    found = exiftool or "nicht gefunden (die Fotos bekommen keine Kameradaten)"
+    found = exiftool or "nicht gefunden (nur verfügbare Basisdaten der Kamera)"
     _service(
         lambda: (
             f"{daemon.status()}\nProtokoll: {default_log_dir() / LOG_FILE_NAME}"
@@ -437,19 +487,32 @@ def _exiftool(state: State) -> Path | None:
 
 @config_app.command(
     "init",
+    cls=GermanCommand,
     help=(
         "Die vollständige Konfigurationsdatei schreiben oder fehlende Schlüssel "
         "ergänzen und die Ordner anlegen. Vorhandene Werte bleiben, wie sie "
         "sind. Gibt Zeilen der Form schlüssel=wert aus (config, status, "
-        "negative, photos, archive und jeden Schalter); status ist created, "
-        "completed (Datei geändert) oder kept."
+        "negative, negative_bw, photos, archive und jeden Schalter); status ist "
+        "created, completed (Datei geändert) oder kept."
     ),
 )
 def config_init(
     ctx: typer.Context,
-    negative: Annotated[Path, typer.Option("--negative", help="Eingangsordner.")],
+    negative: Annotated[
+        Path, typer.Option("--negative", help="Eingangsordner der Farbnegative.")
+    ],
     photos: Annotated[Path, typer.Option("--photos", help="Ausgabeordner.")],
     archive: Annotated[Path, typer.Option("--archive", help="Archivordner.")],
+    negative_bw: Annotated[
+        Path | None,
+        typer.Option(
+            "--negative-bw",
+            help=(
+                "Eingangsordner der Schwarzweiß-Negative (ohne Angabe: "
+                f"„{config_file.BW_FOLDER_NAME}“ neben dem der Farbnegative)."
+            ),
+        ),
+    ] = None,
     off: Annotated[
         list[str] | None,
         typer.Option(
@@ -473,8 +536,8 @@ def config_init(
     An existing config keeps its values; only keys it lacks are added (with
     their defaults) and the switches named with --off are set to false.
     --expert-reset sets every expert threshold to its default.
-    Prints key=value lines (config, status, negative, photos, archive and
-    every switch); status is created, completed (file changed) or kept.
+    Prints key=value lines (config, status, negative, negative_bw, photos,
+    archive and every switch); status is created, completed (file changed) or kept.
     """
     state: State = ctx.obj
     path = state.config_path
@@ -485,13 +548,15 @@ def config_init(
                 "negative_dir": negative,
                 "photos_dir": photos,
                 "archive_dir": archive,
+                **({} if negative_bw is None else {"negative_bw_dir": negative_bw}),
             },
             switches_off=tuple(off or ()),
             service_installed=daemon.installed,
             expert_reset=expert_reset,
         )
         negative_dir, archive_dir, photos_dir = outcome.config.require_dirs()
-        for folder in (negative_dir, photos_dir, archive_dir):
+        negative_bw_dir = outcome.config.input_dir("bw")
+        for folder in outcome.config.folders():
             folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         _fail(state, ConfigError(f"Die Ordner lassen sich nicht anlegen: {exc}"))
@@ -500,17 +565,22 @@ def config_init(
     typer.echo(f"config={path}")
     typer.echo(f"status={outcome.status}")
     typer.echo(f"negative={negative_dir}")
+    typer.echo(f"negative_bw={negative_bw_dir}")
     typer.echo(f"photos={photos_dir}")
     typer.echo(f"archive={archive_dir}")
     for name in SWITCHES:
         typer.echo(f"{name}={str(getattr(outcome.config, name)).lower()}")
 
 
-def _service(action: Any) -> None:
+def _error_line(exc: RfFilmlabError, *, for_launcher: bool) -> str:
+    return f"{ERROR_MARKER if for_launcher else ERROR_PREFIX}{exc}"
+
+
+def _service(action: Any, *, for_launcher: bool = False) -> None:
     try:
         typer.echo(action())
     except RfFilmlabError as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(_error_line(exc, for_launcher=for_launcher), err=True)
         raise typer.Exit(1) from exc
 
 
@@ -550,11 +620,16 @@ def _run(state: State, overrides: dict[str, Any], *, summary: bool = False) -> N
             typer.echo(f"Neue Version {latest} verfügbar: {update.UPDATE_URL}")
         update.mark_notified(RUN_CHANNEL, latest)  # a silent run tells nobody
     try:
-        result = run_batch(cfg)
+        result = _process_inputs(cfg)
     except RfFilmlabError as exc:
         _fail(state, exc)
     except OSError as exc:  # anything the batch did not classify itself
-        _fail(state, FolderError(f"{exc.strerror or exc} ({exc.filename or '-'})"))
+        _fail(
+            state,
+            FolderError(
+                f"{plain_reason(exc)} ({exc.strerror or exc}: {exc.filename or '-'})"
+            ),
+        )
     remember_error_files(cfg)  # this run reports its own failures
     problem = problem_message(result)
     if summary:  # the launcher reports the outcome itself (dialog, no notification)
@@ -571,6 +646,27 @@ def _run(state: State, overrides: dict[str, Any], *, summary: bool = False) -> N
     _report(cfg, state.verbosity, result)
     if result.failed:
         raise typer.Exit(1)
+
+
+def _process_inputs(cfg: Config) -> BatchResult:
+    """Develop each film type separately, then make one sheet for the run."""
+    inputs = cfg.inputs()
+    if len(inputs) == 1:
+        return run_batch(cfg, film=inputs[0][0])
+    photos = cfg.require_dirs()[2]
+    per_folder = cfg.model_copy(update={"contact_sheet": False})
+    results = []
+    try:
+        for film, _folder in inputs:
+            results.append(run_batch(per_folder, film=film))
+            if results[-1].stopped:
+                break  # full disk, vanished drive: the other folder waits too
+    finally:
+        # Keep the sheet for previous successes if a later folder fails.
+        result = merge_results(results)
+        if cfg.contact_sheet:
+            finish_contact_sheet(photos, result)
+    return result
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -618,6 +714,6 @@ def _report(
 
 
 def _fail(state: State, exc: RfFilmlabError) -> NoReturn:
-    typer.echo(f"Error: {exc}", err=True)
+    typer.echo(_error_line(exc, for_launcher=state.for_launcher), err=True)
     typer.echo(f"Konfigurationsdatei: {state.config_path}", err=True)
     raise typer.Exit(1) from exc

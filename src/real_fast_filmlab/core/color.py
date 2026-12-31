@@ -1,4 +1,4 @@
-"""Camera RGB -> sRGB conversion and sRGB transfer function."""
+"""Camera RGB, linear sRGB and D50 ProPhoto RGB transforms."""
 
 import logging
 
@@ -21,6 +21,46 @@ SRGB_TO_XYZ = np.array(
 
 
 D65_WHITE = SRGB_TO_XYZ.sum(axis=1)  # XYZ of sRGB white
+
+
+# ProPhoto RGB (ROMM), D50. Use the same white and colourants for the
+# transform and the embedded ICC profile. The Bradford adaptation is linear
+# and can therefore be folded into the camera transform before any clipping.
+ICC_D50 = (0.9642, 1.0, 0.8249)
+_BRADFORD = np.array(
+    [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ]
+)
+_PRIMARIES = np.array(
+    [
+        [0.7347, 0.1596, 0.0366],
+        [0.2653, 0.8404, 0.0001],
+        [0.0, 0.0, 0.9633],
+    ]
+)
+PROPHOTO_TO_XYZ = _PRIMARIES * np.linalg.solve(_PRIMARIES, ICC_D50)
+_D65_TO_D50 = np.linalg.solve(
+    _BRADFORD, np.diag((_BRADFORD @ ICC_D50) / (_BRADFORD @ D65_WHITE)) @ _BRADFORD
+)
+SRGB_TO_PROPHOTO = np.linalg.solve(PROPHOTO_TO_XYZ, _D65_TO_D50 @ SRGB_TO_XYZ).astype(
+    np.float32
+)
+
+
+def prophoto_encode(linear: FloatImage, *, inplace: bool = False) -> FloatImage:
+    """Encode linear ProPhoto RGB with the ROMM toe and 1.8 exponent."""
+    out = linear if inplace else linear.copy()
+    for start in range(0, out.shape[0], CHUNK_ROWS):
+        chunk = out[start : start + CHUNK_ROWS]
+        np.clip(chunk, 0, 1, out=chunk)
+        low = chunk < 1 / 512
+        toe = chunk[low] * np.float32(16)
+        np.power(chunk, np.float32(1 / 1.8), out=chunk)
+        chunk[low] = toe
+    return out
 
 
 def neutral_color_matrix(

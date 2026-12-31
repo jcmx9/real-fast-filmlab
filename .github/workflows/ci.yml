@@ -117,12 +117,12 @@ jobs:
           version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/real_fast_filmlab/__init__.py)"
           sh install.sh
           "$HOME/.local/bin/rffilmlab" --version | grep -q "rffilmlab $version"
-          for name in Negative Fotos Archiv; do
+          for name in "Negative Farbe" "Negative SW" Fotos Archiv; do
             test -d "$HOME/Pictures/rffilmlab/$name"
           done
           sh install.sh --uninstall
           test ! -e "$HOME/.local/bin/rffilmlab"
-          for name in Negative Fotos Archiv; do
+          for name in "Negative Farbe" "Negative SW" Fotos Archiv; do
             test -d "$HOME/Pictures/rffilmlab/$name"
           done
 
@@ -169,11 +169,11 @@ jobs:
           $app = Join-Path -Path $bin -ChildPath 'rffilmlab.exe'
           if ((& $app --version) -ne "rffilmlab $version") { throw 'wrong version' }
           $base = Join-Path -Path $env:RFFILMLAB_PICTURES_DIR -ChildPath 'rffilmlab'
-          foreach ($name in 'Negative', 'Fotos', 'Archiv') {
+          foreach ($name in 'Negative Farbe', 'Negative SW', 'Fotos', 'Archiv') {
             if (-not (Test-Path -LiteralPath (Join-Path -Path $base -ChildPath $name) -PathType Container)) { throw "folder $name missing" }
           }
           & ([scriptblock]::Create($code)) -Uninstall
           if (Test-Path -LiteralPath $app) { throw 'program not removed' }
-          foreach ($name in 'Negative', 'Fotos', 'Archiv') {
+          foreach ($name in 'Negative Farbe', 'Negative SW', 'Fotos', 'Archiv') {
             if (-not (Test-Path -LiteralPath (Join-Path -Path $base -ChildPath $name) -PathType Container)) { throw "folder $name removed" }
           }

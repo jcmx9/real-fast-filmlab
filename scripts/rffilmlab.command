@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # rffilmlab.command — double-click launcher (macOS).
-# Processes everything in the configured Negative folder once.
+# Processes everything in the configured input folders once.
 set -euo pipefail
 status=0
 if command -v rffilmlab >/dev/null 2>&1; then

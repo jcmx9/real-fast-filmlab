@@ -54,7 +54,7 @@ Issues = "https://github.com/jcmx9/real-fast-filmlab/issues"
 path = "src/real_fast_filmlab/__init__.py"
 
 [tool.bumpversion]
-current_version = "26.11.3"
+current_version = "26.12.0"
 commit = true
 tag = true
 tag_name = "v{new_version}"
@@ -93,13 +93,13 @@ replace = "**Version {new_version}**"
 
 [[tool.bumpversion.files]]
 filename = "README.md"
-search = "`rffilmlab {current_version} | color"
-replace = "`rffilmlab {new_version} | color"
+search = "`rffilmlab {current_version} | Farbe"
+replace = "`rffilmlab {new_version} | Farbe"
 
 [[tool.bumpversion.files]]
 filename = "README.en.md"
-search = "`rffilmlab {current_version} | color"
-replace = "`rffilmlab {new_version} | color"
+search = "`rffilmlab {current_version} | Farbe"
+replace = "`rffilmlab {new_version} | Farbe"
 
 [[tool.bumpversion.files]]
 filename = "README.md"

@@ -7,10 +7,11 @@
 #   curl -LsSf https://raw.githubusercontent.com/jcmx9/real-fast-filmlab/main/install.sh | sh -s -- --uninstall
 #
 # Besides the background service it creates the program "Negative entwickeln"
-# (macOS: ~/Applications, Linux: application menu) that processes the Negative
-# folder once and shows the result.
+# (macOS: ~/Applications, Linux: application menu) that processes the input
+# folders (colour negatives, black-and-white negatives) once and shows the
+# result.
 #
-# Options --ohne-dng, --ohne-tiff, --ohne-kontaktabzug and --ohne-dienst set
+# Options --ohne-dng, --ohne-tiff, --ohne-jpeg, --ohne-kontaktabzug and --ohne-dienst set
 # the switch of the same meaning in the config to false. A run without an
 # option leaves that switch as it is in the config. The background service
 # follows the switch "service" (installed when true, removed when false).
@@ -37,7 +38,7 @@
 #             130 interrupted (Ctrl-C, closed terminal).
 set -eu
 
-RFFILMLAB_VERSION="26.11.3"
+RFFILMLAB_VERSION="26.12.0"
 APP_NAME="real-fast-filmlab"
 REPO_URL="https://github.com/jcmx9/real-fast-filmlab"
 RAW_URL="https://raw.githubusercontent.com/jcmx9/real-fast-filmlab"
@@ -89,10 +90,11 @@ cleanup() {
 }
 
 usage() {
-    say "Aufruf: install.sh [--ohne-dng] [--ohne-tiff] [--ohne-kontaktabzug] [--ohne-dienst] | --uninstall"
+    say "Aufruf: install.sh [--ohne-dng] [--ohne-tiff] [--ohne-jpeg] [--ohne-kontaktabzug] [--ohne-dienst] | --uninstall"
     say "  ohne Option          installieren oder aktualisieren (Schalter bleiben, wie sie sind)"
     say "  --ohne-dng           keine DNG-Dateien (Schalter dng = false)"
     say "  --ohne-tiff          keine TIFF-Dateien (Schalter tiff = false)"
+    say "  --ohne-jpeg          keine JPEG-Dateien (Schalter jpeg = false)"
     say "  --ohne-kontaktabzug  kein Kontaktabzug nach jedem Lauf (Schalter contact_sheet = false)"
     say "  --ohne-dienst        ohne Hintergrunddienst: umwandeln nur über „${LAUNCHER_NAME}“ (Schalter service = false)"
     say "  --uninstall          Programm entfernen (Ordner, Bilder und Einstellungen bleiben)"
@@ -410,9 +412,9 @@ ensure_exiftool() {
     if [ "${status}" -eq 0 ]; then
         say "✓ exiftool installiert."
     elif [ "${status}" -eq 2 ]; then
-        hint "exiftool braucht Perl, das hier fehlt. Das Programm funktioniert trotzdem, nur ohne Kameradaten in den Fotos. Abhilfe: Paket „perl“ bzw. „libimage-exiftool-perl“ installieren."
+        hint "exiftool braucht Perl, das hier fehlt. Das Programm arbeitet mit den vorhandenen Basisdaten der Kamera. Abhilfe: Paket „perl“ bzw. „libimage-exiftool-perl“ installieren."
     else
-        hint "exiftool konnte nicht installiert werden. Das Programm funktioniert trotzdem, nur ohne Kameradaten in den Fotos."
+        hint "exiftool konnte nicht installiert werden. Das Programm arbeitet mit den vorhandenen Basisdaten der Kamera."
     fi
 }
 
@@ -432,7 +434,9 @@ setup_folders() {
     pictures="${RFFILMLAB_PICTURES_DIR:-$(xdg_dir PICTURES "${HOME}/Pictures")}"
     base="${pictures}/rffilmlab"
     say "→ Richte Ordner und Einstellungen ein …"
-    set -- config init --negative "${base}/Negative" --photos "${base}/Fotos" \
+    # a config that exists keeps its folders; the folder for black-and-white
+    # film is put beside the one for colour film by the program
+    set -- config init --negative "${base}/Negative Farbe" --photos "${base}/Fotos" \
         --archive "${base}/Archiv"
     for switch in ${OFF_SWITCHES}; do
         set -- "$@" --off "${switch}"
@@ -443,6 +447,7 @@ setup_folders() {
         return 1
     fi
     NEGATIVE_DIR="$(printf '%s\n' "${output}" | sed -n 's/^negative=//p')"
+    NEGATIVE_BW_DIR="$(printf '%s\n' "${output}" | sed -n 's/^negative_bw=//p')"
     PHOTOS_DIR="$(printf '%s\n' "${output}" | sed -n 's/^photos=//p')"
     ARCHIVE_DIR="$(printf '%s\n' "${output}" | sed -n 's/^archive=//p')"
     CONFIG_FILE="$(printf '%s\n' "${output}" | sed -n 's/^config=//p')"
@@ -522,12 +527,26 @@ add_shortcut() {
     say "✓ Verknüpfung „${2}“ auf dem Schreibtisch."
 }
 
+drop_shortcut_under_another_name() {
+    # drop_shortcut_under_another_name KEY LINK – the link recorded for KEY has
+    # another name than LINK and is still ours: it goes, LINK takes its place
+    recorded="$(state_get "${1}")"
+    if [ -n "${recorded}" ] && [ "${recorded}" != "${2}" ] && [ -L "${recorded}" ] \
+        && [ "$(readlink "${recorded}")" = "$(state_get "${1}_target")" ]; then
+        rm -f "${recorded}"
+        state_unset "${1}"
+        state_unset "${1}_target"
+    fi
+}
+
 setup_shortcuts() {
     desktop="$(desktop_dir)"
     if [ ! -d "${desktop}" ]; then
         return 0
     fi
-    add_shortcut "${desktop}" "Negative" "${NEGATIVE_DIR}" shortcut_negative
+    drop_shortcut_under_another_name shortcut_negative "${desktop}/Negative Farbe"
+    add_shortcut "${desktop}" "Negative Farbe" "${NEGATIVE_DIR}" shortcut_negative
+    add_shortcut "${desktop}" "Negative SW" "${NEGATIVE_BW_DIR}" shortcut_negative_bw
     add_shortcut "${desktop}" "Fotos" "${PHOTOS_DIR}" shortcut_photos
 }
 
@@ -561,7 +580,7 @@ write_launcher_script() {
     {
         printf '#!/bin/sh\n'
         printf '# „%s“ – created by the rffilmlab installer.\n' "${LAUNCHER_NAME}"
-        printf '# Processes the Negative folder once and shows the result.\n'
+        printf '# Processes the input folders once and shows the result.\n'
         printf 'PATH=%s\n' "$(sh_quote "${PATH}")"
         printf 'export PATH\n'
         printf 'RFFILMLAB=%s\n' "$(sh_quote "${2}")"
@@ -665,7 +684,7 @@ result_text() {
     if [ "$(field busy "${line}")" = "1" ]; then
         printf 'Wird gerade im Hintergrund verarbeitet.'
     elif [ "${failed:-0}" -gt 0 ]; then
-        printf '%s %s fertig, %s Fehler – Details in Negative/_Fehler.' "${processed}" "${photos}" "${failed}"
+        printf '%s %s fertig, %s Fehler – Details im Unterordner „_Fehler“ des Eingangsordners.' "${processed}" "${photos}" "${failed}"
     elif [ "${processed:-0}" -gt 0 ]; then
         printf '%s %s fertig.' "${processed}" "${photos}"
     else
@@ -746,7 +765,7 @@ EOF
 Type=Application
 Version=1.0
 Name=${LAUNCHER_NAME}
-Comment=Negative im Ordner „Negative“ jetzt umwandeln
+Comment=Negative in den Eingangsordnern jetzt umwandeln
 Exec=$(desktop_exec_quote "${script}")
 Icon=camera-photo
 Terminal=false
@@ -803,7 +822,7 @@ final_check() {
     say "Hintergrunddienst: ${service_de}"
     case "$(printf '%s\n' "${status_lines}" | grep '^exiftool=' || true)" in
         "") ;;  # no answer: say nothing rather than something wrong
-        "exiftool=") say "exiftool: nicht gefunden (Fotos ohne Kameradaten)" ;;
+        "exiftool=") say "exiftool: nicht gefunden (nur Basisdaten der Kamera)" ;;
         *) say "exiftool: vorhanden" ;;
     esac
 }
@@ -820,17 +839,19 @@ summary() {
         say "Fertig!"
     fi
     if [ -n "${NEGATIVE_DIR}" ]; then
-        say "  Negative (hier Scans hineinlegen): ${NEGATIVE_DIR}"
-        say "  Fotos (hier erscheinen die Bilder): ${PHOTOS_DIR}"
-        say "  Archiv (fertige Scans):            ${ARCHIVE_DIR}"
-        say "  Einstellungen:                     ${CONFIG_FILE}"
+        say "  Farbnegative (Scans hier hineinlegen):         ${NEGATIVE_DIR}"
+        say "  Schwarzweiß-Negative (Scans hier hineinlegen): ${NEGATIVE_BW_DIR}"
+        say "  Fotos (hier erscheinen die Bilder):            ${PHOTOS_DIR}"
+        say "  Archiv (fertige Scans):                        ${ARCHIVE_DIR}"
+        say "  Einstellungen:                                 ${CONFIG_FILE}"
     fi
     if [ "${CONFIG_FAILED}" = "1" ]; then
         :  # nothing is set up: no folder and no launcher to point at
     elif [ "${SERVICE_REMOVED}" = "1" ] || [ "${SERVICE_FAILED}" = "1" ]; then
         say "Ohne Hintergrunddienst: Die Umwandlung startet nur über das Programm „${LAUNCHER_NAME}“${LAUNCHER_PLACE:+ (in ${LAUNCHER_PLACE})}."
     else
-        say "Dateien im Ordner „Negative“ werden automatisch umgewandelt."
+        say "Dateien in den Ordnern „$(basename "${NEGATIVE_DIR}")“ und „$(basename "${NEGATIVE_BW_DIR}")“ werden automatisch umgewandelt."
+        say "Der Ordner legt fest, wie entwickelt wird: Farbfilm oder Schwarzweißfilm."
         if [ -n "${LAUNCHER_PLACE}" ]; then
             say "Sofort umwandeln: Programm „${LAUNCHER_NAME}“ (in ${LAUNCHER_PLACE})."
         fi
@@ -843,6 +864,7 @@ summary() {
 
 do_install() {
     NEGATIVE_DIR=""
+    NEGATIVE_BW_DIR=""
     PHOTOS_DIR=""
     ARCHIVE_DIR=""
     CONFIG_FILE=""
@@ -871,7 +893,7 @@ do_install() {
 # --- uninstall --------------------------------------------------------------
 
 remove_shortcuts() {
-    for key in shortcut_negative shortcut_photos; do
+    for key in shortcut_negative shortcut_negative_bw shortcut_photos; do
         link="$(state_get "${key}")"
         target="$(state_get "${key}_target")"
         if [ -n "${link}" ] && [ -L "${link}" ] && [ -n "${target}" ] \
@@ -979,6 +1001,7 @@ main() {
             --uninstall) mode="uninstall" ;;
             --ohne-dng) OFF_SWITCHES="${OFF_SWITCHES} dng" ;;
             --ohne-tiff) OFF_SWITCHES="${OFF_SWITCHES} tiff" ;;
+            --ohne-jpeg) OFF_SWITCHES="${OFF_SWITCHES} jpeg" ;;
             --ohne-kontaktabzug) OFF_SWITCHES="${OFF_SWITCHES} contact_sheet" ;;
             --ohne-dienst) OFF_SWITCHES="${OFF_SWITCHES} service" ;;
             -h | --help)

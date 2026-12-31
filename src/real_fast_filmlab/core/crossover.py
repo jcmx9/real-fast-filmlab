@@ -3,8 +3,11 @@
 The three dye layers of a colour negative have slightly different gradation
 curves. Film base (x = 0) and white point (x = 1) are neutral after the
 channel normalisation, the mid-tones are not. Per frame, pixels whose green
-sits at mid-grey (x_G about 0.5) give the median red and blue there; the
-exponent k = ln 0.5 / ln mid moves those mids back to 0.5 (x' = x ** k).
+sits at mid-grey (x_G about 0.5) give the median of red, green and blue
+there; the exponent k = ln mid_G / ln mid moves the mids of red and blue
+onto the one of green (x' = x ** k). Measured against green and not against
+0.5: where in the band the tones of a motif pile up says nothing about the
+layers, and neutral pixels must come out with k = 1.
 The roll damps motif colour: the roll's exponent (limited widely, it rests
 on many frames) is multiplied by half of the frame's own deviation from it
 (limited narrowly, a single frame may show motif colour).
@@ -25,6 +28,7 @@ from real_fast_filmlab.core.converter import (
 )
 
 MID_BAND = 0.05  # |x_G - 0.5| below this counts as mid-grey
+MAX_MID_CHROMA = 0.12  # allow layer skew, exclude clearly coloured surfaces
 MIN_MID_PIXELS = 200  # fewer mid-grey pixels in the inner window: no measurement
 MID_CLIP = (0.05, 0.95)  # mids are clipped before the logarithm
 ROLL_MIN_FRAMES = 3  # measured colour frames a roll value needs
@@ -63,13 +67,16 @@ def frame_mids(sample: DensitySample, d_min: Triple, d_white: Triple) -> Triple 
     """Median normalised R, G, B of the mid-grey pixels, or None if too few.
 
     x_c = (D_c - d_min_c) / max(d_white_c - d_min_c, MIN_SPREAD); mid-grey is
-    |x_G - 0.5| < MID_BAND. The minimum counts pixels of the whole window
+    |x_G - 0.5| < MID_BAND with near-neutral channels. Count the whole window
     (selected sample pixels x step).
     """
     lo = np.asarray(d_min, np.float64)
     spread = np.maximum(np.asarray(d_white, np.float64) - lo, MIN_SPREAD)
     x = (sample.pixels - lo) / spread
     selected = x[np.abs(x[:, 1] - 0.5) < MID_BAND]
+    # A coloured patch can have mid-level green. Interpreting its red
+    # and blue as emulsion drift would cast the whole frame (or roll).
+    selected = selected[np.ptp(selected, axis=1) < MAX_MID_CHROMA]
     if selected.shape[0] * sample.step < MIN_MID_PIXELS:
         return None
     r, g, b = np.median(selected, axis=0)
@@ -77,10 +84,11 @@ def frame_mids(sample: DensitySample, d_min: Triple, d_white: Triple) -> Triple 
 
 
 def steepness(mids: Triple) -> Triple:
-    """Exponent k per channel that maps the mid of R and B to 0.5; G keeps 1."""
+    """Exponent k per channel that maps the mid of R and B to G's; G keeps 1."""
+    green = math.log(min(max(mids[1], MID_CLIP[0]), MID_CLIP[1]))
 
     def k(mid: float) -> float:
-        return math.log(0.5) / math.log(min(max(mid, MID_CLIP[0]), MID_CLIP[1]))
+        return green / math.log(min(max(mid, MID_CLIP[0]), MID_CLIP[1]))
 
     return (k(mids[0]), 1.0, k(mids[2]))
 
@@ -89,15 +97,16 @@ def roll_mids(mids: Sequence[Triple]) -> Triple | None:
     """Group median of the frame mids, if the roll agrees (else None).
 
     Needs ROLL_MIN_FRAMES measured frames, and for R and for B at least
-    ROLL_AGREEMENT of them on the same side of 0.5 as the group median.
+    ROLL_AGREEMENT of them on the same side of their green mid as the group
+    median is of its own.
     """
     if len(mids) < ROLL_MIN_FRAMES:
         return None
     values = np.asarray(mids, np.float64)
     median = np.median(values, axis=0)
     for channel in (0, 2):
-        side = np.sign(values[:, channel] - 0.5)
-        share = float(np.mean(side == np.sign(median[channel] - 0.5)))
+        side = np.sign(values[:, channel] - values[:, 1])
+        share = float(np.mean(side == np.sign(median[channel] - median[1])))
         if share < ROLL_AGREEMENT:
             return None
     return (float(median[0]), float(median[1]), float(median[2]))
@@ -127,16 +136,23 @@ def crossover_per_frame(
     groups: Sequence[int],
     limit: float,
     roll_limit: float = ROLL_LIMIT,
+    negatives: Sequence[int] | None = None,
 ) -> list[tuple[Triple, CrossoverSource]]:
-    """Exponent and its source per frame; `mids` None = BW or not measured."""
+    """Exponent and its source per frame; `mids` None = BW or not measured.
+
+    `negatives` names the negative of each frame (see core.negatives): the
+    roll counts each of them once.
+    """
     if limit <= 0.0:
         return [(NO_CROSSOVER, "off")] * len(mids)
     roll: dict[int, Triple | None] = {}
+    numbers = range(len(mids)) if negatives is None else negatives
     for group in set(groups):
-        measured = [
-            m for m, g in zip(mids, groups, strict=True) if g == group and m is not None
-        ]
-        roll[group] = roll_mids(measured)
+        measured: dict[int, list[Triple]] = {}
+        for m, g, negative in zip(mids, groups, numbers, strict=True):
+            if g == group and m is not None:
+                measured.setdefault(negative, []).append(m)
+        roll[group] = roll_mids([_median(m) for m in measured.values()])
     result: list[tuple[Triple, CrossoverSource]] = []
     for mid, group in zip(mids, groups, strict=True):
         group_mids = roll[group]
@@ -154,6 +170,11 @@ def crossover_per_frame(
         k_roll = NO_CROSSOVER if group_mids is None else steepness(group_mids)
         result.append((combine(k_frame, k_roll, limit, roll_limit), source))
     return result
+
+
+def _median(mids: Sequence[Triple]) -> Triple:
+    r, g, b = np.median(np.asarray(mids, np.float64), axis=0)
+    return (float(r), float(g), float(b))
 
 
 def crossover_note(k: Triple, source: CrossoverSource) -> str:

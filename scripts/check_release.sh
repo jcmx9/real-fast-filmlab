@@ -4,7 +4,8 @@
 #   sh scripts/check_release.sh
 #
 # 1. The version in src/real_fast_filmlab/__init__.py, pyproject.toml
-#    (bump-my-version), install.sh, install.ps1 and both README headers agree.
+#    (bump-my-version), install.sh, install.ps1 and both READMEs (header,
+#    example of a processing description, version scheme) agree.
 # 2. constraints.txt (the library versions the installers use) matches
 #    uv.lock; regenerate it with the command in its first lines.
 #
@@ -40,6 +41,11 @@ check_version install.sh 's/^RFFILMLAB_VERSION="\(.*\)"$/\1/p'
 check_version install.ps1 "s/^\$script:Version = '\(.*\)'\$/\1/p"
 check_version README.md 's/.*\*\*Version \([^*]*\)\*\*.*/\1/p'
 check_version README.en.md 's/.*\*\*Version \([^*]*\)\*\*.*/\1/p'
+for readme in README.md README.en.md; do
+    check_version "${readme}" 's/.*`rffilmlab \([0-9][^ ]*\) | .*/\1/p'
+done
+check_version README.md 's/.*(z\. B\. .\([0-9][0-9a-z.]*\).).*/\1/p'
+check_version README.en.md 's/.*(e\.g\. .\([0-9][0-9a-z.]*\).).*/\1/p'
 
 tmp="$(mktemp "${TMPDIR:-/tmp}/constraints.XXXXXX")"
 trap 'rm -f "${tmp}"' EXIT

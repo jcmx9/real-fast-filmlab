@@ -11,6 +11,7 @@ from real_fast_filmlab.core.color import neutral_color_matrix
 from real_fast_filmlab.core.converter import FloatImage
 from real_fast_filmlab.core.geometry import Rect
 from real_fast_filmlab.fileio.atomic import atomic_write
+from real_fast_filmlab.fileio.camera_exif import NO_CAPTURE, CameraExif
 
 PHOTOMETRIC_LINEAR_RAW = 34892
 PREDICTOR_FLOATINGPOINT_X2 = 34894
@@ -36,6 +37,7 @@ def write_dng(
     description: str,
     preview: npt.NDArray[np.uint8],
     integer: bool = False,
+    capture: CameraExif = NO_CAPTURE,
 ) -> None:
     """Write `linear` (H, W, 3, black = 0.0, white = 1.0) as DNG with a preview.
 
@@ -68,7 +70,7 @@ def write_dng(
                 photometric="rgb",
                 subfiletype=1,
                 subifds=1,
-                extratags=tags,
+                extratags=tags + capture.tiff_tags(),
                 metadata=None,
                 description=ascii_description,
                 software=f"real-fast-filmlab {__version__}",
@@ -84,6 +86,7 @@ def write_dng(
                         (50717, "I", 3, (65535, 65535, 65535), True),  # WhiteLevel
                     ],
                     metadata=None,
+                    software=False,  # named once, for the whole file
                 )
             else:
                 tif.write(
@@ -95,7 +98,10 @@ def write_dng(
                     predictor=PREDICTOR_FLOATINGPOINT_X2,
                     tile=(256, 256),
                     metadata=None,
+                    software=False,
                 )
+
+        capture.write_directory(tmp)
 
     atomic_write(path, write, create_parents=False, exclusive=True)
 
